@@ -188,8 +188,14 @@ fun EditorScreen(
         }
     }
 
-    // Real-time live playback watermark removal previewer (renders transparent masked patches over TextureView at ~25fps!)
-    val livePreviewer = remember { LiveWatermarkPreviewer(512, 288) }
+    // Real-time live playback watermark removal previewer matched to video aspect ratio for sharp silhouette preview!
+    val livePreviewer = remember(video.displayWidth, video.displayHeight) {
+        val maxSide = 640f
+        val scale = maxSide / maxOf(video.displayWidth, video.displayHeight).coerceAtLeast(1)
+        val pw = ((video.displayWidth * scale).toInt() and 1.inv()).coerceIn(256, 640)
+        val ph = ((video.displayHeight * scale).toInt() and 1.inv()).coerceIn(256, 640)
+        LiveWatermarkPreviewer(pw, ph)
+    }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
     var liveOverlayBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var liveOverlayFrameTick by remember { mutableIntStateOf(0) }
@@ -769,6 +775,7 @@ fun EditorScreen(
                 onSelectTrack = viewModel::selectWatermark,
                 onUpdateMode = viewModel::updateWatermarkMode,
                 onUpdateMosaicSize = viewModel::updateWatermarkMosaicSize,
+                onToggleSilhouetteMode = viewModel::toggleWatermarkSilhouetteMode,
                 onApplyIntervalPreset = viewModel::applyWatermarkIntervalPreset,
                 onToggleEnabled = viewModel::toggleWatermarkEnabled,
                 onDeleteTrack = viewModel::deleteWatermark

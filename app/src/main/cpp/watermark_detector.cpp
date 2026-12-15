@@ -582,167 +582,275 @@ void refineWatermarkMask(
 ) {
     int total = roiW * roiH;
     std::memset(outBinaryMask, 0, total);
+    std::memset(outFeatherMask, 0, total);
+    if (roiW < 4 || roiH < 4) return;
 
     int x0 = std::clamp(bx, 0, roiW - 1);
     int y0 = std::clamp(by, 0, roiH - 1);
-    int x1 = std::clamp(bx + bw, 0, roiW);
-    int y1 = std::clamp(by + bh, 0, roiH);
+    int x1 = std::clamp(bx + bw, x0 + 1, roiW);
+    int y1 = std::clamp(by + bh, y0 + 1, roiH);
+    int effW = x1 - x0;
+    int effH = y1 - y0;
 
     int K = static_cast<int>(alignedRgbFrames.size());
     if (K < 3) {
-        // Single/two-frame fallback: clean rounded rectangle inside (bx, by, bw, bh)
-        int cornerR = std::min(bw, bh) / 8;
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
-                bool inside = true;
-                if (cornerR > 2) {
-                    int lx = x - x0, rx = (x1 - 1) - x;
-                    int ty = y - y0, byd = (y1 - 1) - y;
-                    if (lx < cornerR && ty < cornerR && (cornerR - lx) * (cornerR - lx) + (cornerR - ty) * (cornerR - ty) > cornerR * cornerR) inside = false;
-                    if (rx < cornerR && ty < cornerR && (cornerR - rx) * (cornerR - rx) + (cornerR - ty) * (cornerR - ty) > cornerR * cornerR) inside = false;
-                    if (lx < cornerR && byd < cornerR && (cornerR - lx) * (cornerR - lx) + (cornerR - byd) * (cornerR - byd) > cornerR * cornerR) inside = false;
-                    if (rx < cornerR && byd < cornerR && (cornerR - rx) * (cornerR - rx) + (cornerR - byd) * (cornerR - byd) > cornerR * cornerR) inside = false;
-                }
-                if (inside) outBinaryMask[y * roiW + x] = 255;
+                outBinaryMask[y * roiW + x] = 255;
             }
         }
-        buildFeatherMask(outBinaryMask, roiW, roiH, 3, outFeatherMask);
+        buildFeatherMask(outBinaryMask, roiW, roiH, 2, outFeatherMask);
         return;
     }
 
-    // Multi-frame temporal refinement: separates exact opaque + translucent watermark silhouette from clean dynamic background!
-    std::vector<float> meanR(total, 0), meanG(total, 0), meanB(total, 0);
-    std::vector<float> sumGx(total, 0), sumGy(total, 0), sumGm(total, 0);
-    std::vector<uint8_t> lum(total);
+    // Step 1: Reference-frame directional gradient agreement filter.
+    // Frame 0 is the user's reference frame where the watermark is visible. Filtering out frames
+    // where the watermark is absent (e.g. clean intros/black fades) prevents dilution of persistent edges!
+    std::vector<const uint8_t*> activeFrames;
+    activeFrames.reserve(K);
+    activeFrames.push_back(alignedRgbFrames[0]);
 
-    for (int f = 0; f < K; ++f) {
-        const uint8_t* rgb = alignedRgbFrames[f];
+    if (K >= 4) {
+        std::vector<uint8_t> refLum(total);
+        const uint8_t* refRgb = alignedRgbFrames[0];
         for (int i = 0; i < total; ++i) {
-            int r = rgb[i * 3 + 0];
-            int g = rgb[i * 3 + 1];
-            int b = rgb[i * 3 + 2];
-            meanR[i] += r;
-            meanG[i] += g;
-            meanB[i] += b;
-            lum[i] = static_cast<uint8_t>((r * 77 + g * 150 + b * 29) >> 8);
+            refLum[i] = static_cast<uint8_t>((refRgb[i * 3 + 0] * 77 + refRgb[i * 3 + 1] * 150 + refRgb[i * 3 + 2] * 29) >> 8);
+        }
+
+        struct RefEdge { int idx; float gx; float gy; float mag; };
+        std::vector<RefEdge> refEdges;
+        refEdges.reserve((effW * effH) / 4);
+        for (int y = std::max(1, y0); y < std::min(roiH - 1, y1); ++y) {
+            int row = y * roiW;
+            for (int x = std::max(1, x0); x < std::min(roiW - 1, x1); ++x) {
+                int idx = row + x;
+                float gx = static_cast<float>(refLum[idx + 1]) - static_cast<float>(refLum[idx - 1]);
+                float gy = static_cast<float>(refLum[idx + roiW]) - static_cast<float>(refLum[idx - roiW]);
+                float mag = std::hypot(gx, gy);
+                if (mag > 14.0f) {
+                    refEdges.push_back({idx, gx, gy, mag});
+                }
+            }
+        }
+
+        if (refEdges.size() >= 12) {
+            std::vector<uint8_t> fLum(total);
+            for (int f = 1; f < K; ++f) {
+                const uint8_t* rgb = alignedRgbFrames[f];
+                for (int i = 0; i < total; ++i) {
+                    fLum[i] = static_cast<uint8_t>((rgb[i * 3 + 0] * 77 + rgb[i * 3 + 1] * 150 + rgb[i * 3 + 2] * 29) >> 8);
+                }
+                double dot = 0.0, denom = 0.0;
+                for (const auto& e : refEdges) {
+                    float fgx = static_cast<float>(fLum[e.idx + 1]) - static_cast<float>(fLum[e.idx - 1]);
+                    float fgy = static_cast<float>(fLum[e.idx + roiW]) - static_cast<float>(fLum[e.idx - roiW]);
+                    float fmag = std::hypot(fgx, fgy);
+                    dot += static_cast<double>(e.gx * fgx + e.gy * fgy);
+                    denom += static_cast<double>(e.mag * fmag);
+                }
+                float agree = (denom > 1e-3) ? static_cast<float>(dot / denom) : 0.0f;
+                if (agree > 0.10f) {
+                    activeFrames.push_back(rgb);
+                }
+            }
+        }
+    }
+    if (activeFrames.size() < 3) {
+        activeFrames = alignedRgbFrames;
+    }
+
+    int M = static_cast<int>(activeFrames.size());
+    float invM = 1.0f / static_cast<float>(M);
+
+    // Step 2: Multi-channel RGB persistent signed gradient + temporal RGB statistics.
+    // Checking all 3 RGB channels catches colored watermarks even on iso-luminant backgrounds!
+    std::vector<float> meanR(total, 0.0f), meanG(total, 0.0f), meanB(total, 0.0f);
+    std::vector<float> sumGxR(total, 0.0f), sumGyR(total, 0.0f), sumGmR(total, 0.0f);
+    std::vector<float> sumGxG(total, 0.0f), sumGyG(total, 0.0f), sumGmG(total, 0.0f);
+    std::vector<float> sumGxB(total, 0.0f), sumGyB(total, 0.0f), sumGmB(total, 0.0f);
+
+    for (int f = 0; f < M; ++f) {
+        const uint8_t* rgb = activeFrames[f];
+        for (int i = 0; i < total; ++i) {
+            meanR[i] += rgb[i * 3 + 0];
+            meanG[i] += rgb[i * 3 + 1];
+            meanB[i] += rgb[i * 3 + 2];
         }
         for (int y = std::max(1, y0); y < std::min(roiH - 1, y1); ++y) {
             int row = y * roiW;
             for (int x = std::max(1, x0); x < std::min(roiW - 1, x1); ++x) {
                 int idx = row + x;
-                float gx = static_cast<float>(lum[idx + 1]) - static_cast<float>(lum[idx - 1]);
-                float gy = static_cast<float>(lum[idx + roiW]) - static_cast<float>(lum[idx - roiW]);
-                sumGx[idx] += gx;
-                sumGy[idx] += gy;
-                sumGm[idx] += std::fabs(gx) + std::fabs(gy);
+                int iL = (idx - 1) * 3, iR = (idx + 1) * 3;
+                int iU = (idx - roiW) * 3, iD = (idx + roiW) * 3;
+
+                float gxR = static_cast<float>(rgb[iR + 0]) - static_cast<float>(rgb[iL + 0]);
+                float gyR = static_cast<float>(rgb[iD + 0]) - static_cast<float>(rgb[iU + 0]);
+                sumGxR[idx] += gxR; sumGyR[idx] += gyR; sumGmR[idx] += std::fabs(gxR) + std::fabs(gyR);
+
+                float gxG = static_cast<float>(rgb[iR + 1]) - static_cast<float>(rgb[iL + 1]);
+                float gyG = static_cast<float>(rgb[iD + 1]) - static_cast<float>(rgb[iU + 1]);
+                sumGxG[idx] += gxG; sumGyG[idx] += gyG; sumGmG[idx] += std::fabs(gxG) + std::fabs(gyG);
+
+                float gxB = static_cast<float>(rgb[iR + 2]) - static_cast<float>(rgb[iL + 2]);
+                float gyB = static_cast<float>(rgb[iD + 2]) - static_cast<float>(rgb[iU + 2]);
+                sumGxB[idx] += gxB; sumGyB[idx] += gyB; sumGmB[idx] += std::fabs(gxB) + std::fabs(gyB);
             }
         }
     }
 
-    float invK = 1.0f / static_cast<float>(K);
     for (int i = 0; i < total; ++i) {
-        meanR[i] *= invK;
-        meanG[i] *= invK;
-        meanB[i] *= invK;
+        meanR[i] *= invM;
+        meanG[i] *= invM;
+        meanB[i] *= invM;
     }
 
     std::vector<float> rgbStd(total, 999.0f);
-    std::vector<float> varR(total, 0), varG(total, 0), varB(total, 0);
-    for (int f = 0; f < K; ++f) {
-        const uint8_t* rgb = alignedRgbFrames[f];
-        for (int y = y0; y < y1; ++y) {
-            int row = y * roiW;
-            for (int x = x0; x < x1; ++x) {
-                int i = row + x;
-                float dr = rgb[i * 3 + 0] - meanR[i];
-                float dg = rgb[i * 3 + 1] - meanG[i];
-                float db = rgb[i * 3 + 2] - meanB[i];
-                varR[i] += dr * dr;
-                varG[i] += dg * dg;
-                varB[i] += db * db;
-            }
+    std::vector<float> varR(total, 0.0f), varG(total, 0.0f), varB(total, 0.0f);
+    for (int f = 0; f < M; ++f) {
+        const uint8_t* rgb = activeFrames[f];
+        for (int i = 0; i < total; ++i) {
+            float dr = rgb[i * 3 + 0] - meanR[i];
+            float dg = rgb[i * 3 + 1] - meanG[i];
+            float db = rgb[i * 3 + 2] - meanB[i];
+            varR[i] += dr * dr;
+            varG[i] += dg * dg;
+            varB[i] += db * db;
         }
     }
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            int i = y * roiW + x;
-            rgbStd[i] = (std::sqrt(varR[i] * invK) + std::sqrt(varG[i] * invK) + std::sqrt(varB[i] * invK)) / 3.0f;
-        }
+    for (int i = 0; i < total; ++i) {
+        rgbStd[i] = (std::sqrt(varR[i] * invM) + std::sqrt(varG[i] * invM) + std::sqrt(varB[i] * invM)) / 3.0f;
     }
 
-    // Measure background std outside the watermark box to adaptively threshold opaque pixels!
+    // Measure exterior background std outside the user's box
     float bgStdSum = 0.0f;
     int bgCnt = 0;
     for (int y = 0; y < roiH; y += 2) {
         for (int x = 0; x < roiW; x += 2) {
             if (x >= x0 && x < x1 && y >= y0 && y < y1) continue;
-            // compute quick std for this exterior pixel
-            float vr = 0, vg = 0, vb = 0;
-            int i = y * roiW + x;
-            for (int f = 0; f < K; ++f) {
-                const uint8_t* rgb = alignedRgbFrames[f];
-                float dr = rgb[i * 3 + 0] - meanR[i];
-                float dg = rgb[i * 3 + 1] - meanG[i];
-                float db = rgb[i * 3 + 2] - meanB[i];
-                vr += dr * dr; vg += dg * dg; vb += db * db;
-            }
-            bgStdSum += (std::sqrt(vr * invK) + std::sqrt(vg * invK) + std::sqrt(vb * invK)) / 3.0f;
+            bgStdSum += rgbStd[y * roiW + x];
             bgCnt++;
         }
     }
     float avgBgStd = bgCnt > 0 ? (bgStdSum / bgCnt) : 25.0f;
-    float opaqueThresh = std::clamp(avgBgStd * 0.42f, 8.0f, 18.0f);
+    bool bgIsDynamic = (avgBgStd >= 7.0f);
+    float opaqueThresh = std::clamp(avgBgStd * 0.36f, 5.0f, 14.0f);
 
-    std::vector<uint8_t> edgeSeed(total, 0);
+    // Step 3: Build tight persistent edge seed map inside [x0..x1) x [y0..y1)
+    std::vector<uint8_t> edgeRaw(total, 0);
     std::vector<uint8_t> opaqueCand(total, 0);
 
     for (int y = std::max(1, y0); y < std::min(roiH - 1, y1); ++y) {
         int row = y * roiW;
         for (int x = std::max(1, x0); x < std::min(roiW - 1, x1); ++x) {
             int i = row + x;
-            float pg = std::hypot(sumGx[i] * invK, sumGy[i] * invK);
-            float coh = pg / (sumGm[i] * invK + 1e-4f);
-            if (pg > 16.0f && coh > 0.45f) {
-                edgeSeed[i] = 255;
+            float pgR = std::hypot(sumGxR[i] * invM, sumGyR[i] * invM);
+            float cohR = pgR / (sumGmR[i] * invM + 1e-4f);
+            float pgG = std::hypot(sumGxG[i] * invM, sumGyG[i] * invM);
+            float cohG = pgG / (sumGmG[i] * invM + 1e-4f);
+            float pgB = std::hypot(sumGxB[i] * invM, sumGyB[i] * invM);
+            float cohB = pgB / (sumGmB[i] * invM + 1e-4f);
+
+            float bestPg = pgR, bestCoh = cohR;
+            if (pgG * cohG > bestPg * bestCoh) { bestPg = pgG; bestCoh = cohG; }
+            if (pgB * cohB > bestPg * bestCoh) { bestPg = pgB; bestCoh = cohB; }
+
+            if ((bestPg > 14.0f && bestCoh > 0.46f) || (bestPg > 9.0f && bestCoh > 0.62f)) {
+                edgeRaw[i] = 255;
             }
-            if (rgbStd[i] < opaqueThresh) {
+            if (bgIsDynamic && rgbStd[i] < opaqueThresh) {
                 opaqueCand[i] = 255;
             }
         }
     }
 
-    // Keep opaque components that touch or contain persistent edges (prevents masking static blank sky)
+    // Suppress isolated 1px speckle noise in edgeSeed
+    std::vector<uint8_t> edgeSeed(total, 0);
+    for (int y = std::max(1, y0); y < std::min(roiH - 1, y1); ++y) {
+        for (int x = std::max(1, x0); x < std::min(roiW - 1, x1); ++x) {
+            int i = y * roiW + x;
+            if (!edgeRaw[i]) continue;
+            int nb = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    if (edgeRaw[(y + dy) * roiW + (x + dx)]) nb++;
+                }
+            }
+            if (nb >= 1) edgeSeed[i] = 255;
+        }
+    }
+
+    // Step 4: Mark exterior-connected background so static walls/sky can NEVER leak into opaqueCand!
+    // Flood from all exterior pixels through non-edge pixels with smooth color continuity.
+    std::vector<uint8_t> exteriorBg(total, 0);
+    std::queue<int> q;
+    for (int y = 0; y < roiH; ++y) {
+        for (int x = 0; x < roiW; ++x) {
+            if (x < x0 || x >= x1 || y < y0 || y >= y1) {
+                int i = y * roiW + x;
+                exteriorBg[i] = 1;
+                q.push(i);
+            }
+        }
+    }
+    const int dx4[4] = {-1, 1, 0, 0};
+    const int dy4[4] = {0, 0, -1, 1};
+    while (!q.empty()) {
+        int idx = q.front();
+        q.pop();
+        int cy = idx / roiW;
+        int cx = idx % roiW;
+        for (int d = 0; d < 4; ++d) {
+            int nx = cx + dx4[d];
+            int ny = cy + dy4[d];
+            if (nx < 0 || nx >= roiW || ny < 0 || ny >= roiH) continue;
+            int nIdx = ny * roiW + nx;
+            if (exteriorBg[nIdx] || edgeSeed[nIdx]) continue;
+            // Flood across non-edge pixels if color is continuous OR background is dynamic (not opaque watermark)
+            float colDiff = std::fabs(meanR[nIdx] - meanR[idx]) +
+                            std::fabs(meanG[nIdx] - meanG[idx]) +
+                            std::fabs(meanB[nIdx] - meanB[idx]);
+            if (!opaqueCand[nIdx] || colDiff < 32.0f) {
+                exteriorBg[nIdx] = 1;
+                q.push(nIdx);
+            }
+        }
+    }
+
+    // Step 5: Assemble tight watermark silhouette = persistent edges + non-exterior opaque interior
+    // + enclosed semi-transparent interior!
     std::vector<uint8_t> rawMask(total, 0);
     std::vector<uint8_t> visited(total, 0);
-    std::queue<int> q;
 
     for (int y = y0; y < y1; ++y) {
         for (int x = x0; x < x1; ++x) {
             int i = y * roiW + x;
             if (edgeSeed[i]) {
                 rawMask[i] = 255;
-                if (!visited[i]) {
-                    visited[i] = 1;
-                    q.push(i);
+                visited[i] = 1;
+                q.push(i);
+            } else if (!exteriorBg[i]) {
+                // Pixel strictly enclosed by persistent watermark edges (unreachable from box exterior!).
+                // Include if opaque OR semi-transparent (lower temporal variance than background).
+                if (opaqueCand[i] || !bgIsDynamic || rgbStd[i] < avgBgStd * 0.82f) {
+                    rawMask[i] = 255;
                 }
             }
         }
     }
 
-    // Flood from persistent edge seeds into touching opaqueCand pixels (1px neighbor expansion)
+    // Flood from persistent edges into touching non-exterior opaque pixels (fills solid opaque logos/banners)
     while (!q.empty()) {
         int idx = q.front();
         q.pop();
         int cy = idx / roiW;
         int cx = idx % roiW;
-        const int dx4[4] = {-1, 1, 0, 0};
-        const int dy4[4] = {0, 0, -1, 1};
         for (int d = 0; d < 4; ++d) {
             int nx = cx + dx4[d];
             int ny = cy + dy4[d];
             if (nx < x0 || nx >= x1 || ny < y0 || ny >= y1) continue;
             int nIdx = ny * roiW + nx;
-            if (!visited[nIdx] && (opaqueCand[nIdx] || edgeSeed[nIdx])) {
+            if (!visited[nIdx] && opaqueCand[nIdx] && !exteriorBg[nIdx]) {
                 visited[nIdx] = 1;
                 rawMask[nIdx] = 255;
                 q.push(nIdx);
@@ -750,17 +858,23 @@ void refineWatermarkMask(
         }
     }
 
-    // Morphological close (radius 5) to seal interior gaps in text/logos, then dilate by dilatePx for 100% halo removal!
+    // Step 6: Tight morphological close (seals thin stroke interiors WITHOUT fusing separate letters!)
+    // + small safety dilation (covers anti-aliasing, drop shadow, and 4:2:0 chroma fringes while minimizing area!).
+    int closeRad = std::clamp(std::min(effW, effH) / 36, 1, 2);
+    int safeDilate = std::clamp(dilatePx, 1, 3);
     std::vector<uint8_t> closed1, closed2, finalMask;
-    morphDilate(rawMask, closed1, roiW, roiH, 5);
-    morphErode(closed1, closed2, roiW, roiH, 3);
-    morphDilate(closed2, finalMask, roiW, roiH, std::max(3, dilatePx));
+    morphDilate(rawMask, closed1, roiW, roiH, closeRad);
+    morphErode(closed1, closed2, roiW, roiH, closeRad);
+    morphDilate(closed2, finalMask, roiW, roiH, safeDilate);
 
-    // Clamp mask slightly inside box+dilate bounds & check coverage safety
     int maskedCount = 0;
-    int boxArea = std::max(1, (x1 - x0) * (y1 - y0));
-    for (int y = std::max(0, y0 - dilatePx); y < std::min(roiH, y1 + dilatePx); ++y) {
-        for (int x = std::max(0, x0 - dilatePx); x < std::min(roiW, x1 + dilatePx); ++x) {
+    int boxArea = std::max(1, effW * effH);
+    int cX0 = std::max(0, x0 - safeDilate);
+    int cY0 = std::max(0, y0 - safeDilate);
+    int cX1 = std::min(roiW, x1 + safeDilate);
+    int cY1 = std::min(roiH, y1 + safeDilate);
+    for (int y = cY0; y < cY1; ++y) {
+        for (int x = cX0; x < cX1; ++x) {
             int i = y * roiW + x;
             if (finalMask[i]) {
                 outBinaryMask[i] = 255;
@@ -769,8 +883,8 @@ void refineWatermarkMask(
         }
     }
 
-    // Safety fallback if watermark was too faint/static-scene to separate cleanly
-    if (maskedCount < boxArea * 0.04f) {
+    // Safety fallback if watermark was invisible/too faint to separate cleanly
+    if (maskedCount < static_cast<int>(boxArea * 0.015f)) {
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
                 outBinaryMask[y * roiW + x] = 255;
@@ -778,7 +892,7 @@ void refineWatermarkMask(
         }
     }
 
-    buildFeatherMask(outBinaryMask, roiW, roiH, 3, outFeatherMask);
+    buildFeatherMask(outBinaryMask, roiW, roiH, 2, outFeatherMask);
 }
 
 GradientTemplate buildGradientTemplate(

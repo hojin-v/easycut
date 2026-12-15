@@ -15,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
@@ -43,6 +44,7 @@ import com.collector.videoeditor.model.WatermarkTrack
 import com.collector.videoeditor.ui.theme.EditorColors
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Interactive zoomable (1x..6x pinch-to-zoom & pan) fixed-region watermark box editor overlay.
@@ -233,16 +235,31 @@ fun WatermarkOverlayCanvas(
                 val isSelected = track.id == selectedTrackId
                 val color = if (isSelected) EditorColors.KeepGreen else EditorColors.OneUiBlue
 
-                drawRect(color.copy(alpha = 0.14f), Offset(x, y), Size(w, h))
+                drawRect(color.copy(alpha = 0.10f), Offset(x, y), Size(w, h))
                 drawRect(
                     color = color,
                     topLeft = Offset(x, y),
                     size = Size(w, h),
                     style = Stroke(
-                        width = if (isSelected) 3.5f else 2.5f,
+                        width = if (isSelected) 3.0f else 2.0f,
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f))
                     )
                 )
+
+                // Show tight detected watermark silhouette bounds inside the user's box when minimized!
+                val sil = if (track.useSilhouetteMask) track.silhouetteMask else null
+                if (sil != null) {
+                    val sx = nxToX(sil.normX)
+                    val sy = nyToY(sil.normY)
+                    val sw = sil.normW * size.width * zoomScale
+                    val sh = sil.normH * size.height * zoomScale
+                    drawRect(
+                        color = EditorColors.KeepGreen,
+                        topLeft = Offset(sx, sy),
+                        size = Size(sw, sh),
+                        style = Stroke(width = 2.0f)
+                    )
+                }
             }
 
             if (isDrawing) {
@@ -283,6 +300,7 @@ fun WatermarkPanel(
     onSelectTrack: (Long) -> Unit,
     onUpdateMode: (Long, RemovalMode) -> Unit,
     onUpdateMosaicSize: (Long, Int) -> Unit,
+    onToggleSilhouetteMode: (Long) -> Unit,
     onApplyIntervalPreset: (Long, MaskIntervalPreset) -> Unit,
     onToggleEnabled: (Long) -> Unit,
     onDeleteTrack: (Long) -> Unit
@@ -544,6 +562,42 @@ fun WatermarkPanel(
                     Icon(Icons.Rounded.EditLocationAlt, contentDescription = null, tint = EditorColors.TrimYellow, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("위치 수정", color = EditorColors.TrimYellow, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+
+                // Minimal-area Fixed Watermark Silhouette toggle (default ON) vs Full Rectangle
+                val silOn = selected.useSilhouetteMask
+                val silLabel = when {
+                    !silOn -> "사각형 전체"
+                    selected.isAnalyzingSilhouette -> "워터마크 감지 중..."
+                    selected.silhouetteMask != null -> "워터마크만 (${(selected.silhouetteMask.coverageRatio * 100f).roundToInt()}%)"
+                    else -> "워터마크만"
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (silOn) EditorColors.KeepGreen.copy(alpha = 0.16f) else EditorColors.CardElevated)
+                        .border(
+                            1.dp,
+                            if (silOn) EditorColors.KeepGreen else EditorColors.Divider,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable { onToggleSilhouetteMode(selected.id) }
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.AutoFixHigh,
+                        contentDescription = null,
+                        tint = if (silOn) EditorColors.KeepGreen else EditorColors.TextMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = silLabel,
+                        color = if (silOn) EditorColors.KeepGreen else EditorColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (silOn) FontWeight.Bold else FontWeight.Medium
+                    )
                 }
 
                 if (selected.removalMode == RemovalMode.MOSAIC) {

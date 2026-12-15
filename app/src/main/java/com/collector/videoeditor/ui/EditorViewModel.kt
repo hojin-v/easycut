@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.collector.videoeditor.engine.ThumbnailStripLoader
 import com.collector.videoeditor.engine.VideoExporter
 import com.collector.videoeditor.engine.VideoProbe
+import com.collector.videoeditor.engine.WatermarkSilhouetteExtractor
 import com.collector.videoeditor.model.AspectRatioPreset
 import com.collector.videoeditor.model.CropRect
 import com.collector.videoeditor.model.EditedTimelineMapper
@@ -125,6 +126,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val maskIdGen = AtomicLong(1L)
     private val undoStack = ArrayDeque<EditSnapshot>()
     private val redoStack = ArrayDeque<EditSnapshot>()
+    private val silhouetteJobs = HashMap<Long, Job>()
 
     init {
         // Observe process-wide foreground service export state so re-opening app always shows live progress/result!
@@ -178,6 +180,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeVideo() {
+        silhouetteJobs.values.forEach { it.cancel() }
+        silhouetteJobs.clear()
         _uiState.value = EditorUiState(
             isExporting = ExportJobManager.state.value.isExporting,
             exportProgress = ExportJobManager.state.value.progress
@@ -565,20 +569,31 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Instant (0ms) fixed-region watermark mask commit!
+     * Instant (0ms) fixed-region watermark mask commit + fast background silhouette extraction
+     * (~250ms) so masking applies ONLY to the fixed-position watermark instead of the whole rectangle!
      */
     fun confirmManualWatermarkBox() {
         val st = _uiState.value
         val r = st.manualBoxRect
         val editId = st.editingWatermarkId
+        val refTimeMs = st.playheadMs
 
         pushUndo()
+        val targetId: Long
         if (editId != null) {
+            targetId = editId
             _uiState.update { cur ->
                 cur.copy(
                     watermarks = cur.watermarks.map { t ->
                         if (t.id == editId) {
-                            t.copy(normX = r.left, normY = r.top, normW = r.width, normH = r.height)
+                            t.copy(
+                                normX = r.left,
+                                normY = r.top,
+                                normW = r.width,
+                                normH = r.height,
+                                silhouetteMask = null,
+                                isAnalyzingSilhouette = t.useSilhouetteMask
+                            )
                         } else t
                     },
                     isDrawingWatermarkBox = false,
@@ -587,6 +602,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         } else {
             val newId = maskIdGen.getAndIncrement()
+            targetId = newId
             val track = WatermarkTrack(
                 id = newId,
                 label = "영역 #${st.watermarks.size + 1}",
@@ -595,9 +611,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 normW = r.width,
                 normH = r.height,
                 activeIntervals = emptyList(), // Full video by default
-                removalMode = RemovalMode.BLUR_COVER,
+                removalMode = RemovalMode.AMBIENT_COVER,
                 mosaicBlockSize = 16,
-                enabled = true
+                enabled = true,
+                useSilhouetteMask = true,
+                silhouetteMask = null,
+                isAnalyzingSilhouette = true
             )
             _uiState.update { cur ->
                 cur.copy(
@@ -608,6 +627,83 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     exportConfig = cur.exportConfig.copy(losslessStreamCopy = false)
                 )
             }
+        }
+
+        val updated = _uiState.value.watermarks.firstOrNull { it.id == targetId }
+        if (updated != null && updated.useSilhouetteMask) {
+            extractSilhouetteForTrack(targetId, refTimeMs)
+        }
+    }
+
+    private fun extractSilhouetteForTrack(trackId: Long, referenceTimeMs: Long?) {
+        val st = _uiState.value
+        val video = st.video ?: return
+        val track = st.watermarks.firstOrNull { it.id == trackId } ?: return
+        val keptSegs = st.effectiveSegments
+
+        silhouetteJobs[trackId]?.cancel()
+        _uiState.update { cur ->
+            cur.copy(
+                watermarks = cur.watermarks.map {
+                    if (it.id == trackId) it.copy(isAnalyzingSilhouette = true) else it
+                }
+            )
+        }
+        val expectedBox = QuadCoords(track.normX, track.normY, track.normW, track.normH)
+        val expectedIntervals = track.activeIntervals
+
+        silhouetteJobs[trackId] = viewModelScope.launch {
+            val extracted = try {
+                WatermarkSilhouetteExtractor.extract(
+                    context = getApplication(),
+                    video = video,
+                    track = track,
+                    keptSegments = keptSegs,
+                    referenceTimeMs = referenceTimeMs
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w(TAG, "Background silhouette extraction failed for #$trackId: ${e.message}")
+                null
+            }
+
+            _uiState.update { cur ->
+                cur.copy(
+                    watermarks = cur.watermarks.map { t ->
+                        if (t.id == trackId &&
+                            QuadCoords(t.normX, t.normY, t.normW, t.normH) == expectedBox &&
+                            t.activeIntervals == expectedIntervals
+                        ) {
+                            t.copy(silhouetteMask = extracted, isAnalyzingSilhouette = false)
+                        } else t
+                    }
+                )
+            }
+        }
+    }
+
+    private data class QuadCoords(val x: Float, val y: Float, val w: Float, val h: Float)
+
+    fun toggleWatermarkSilhouetteMode(trackId: Long) {
+        val st = _uiState.value
+        val target = st.watermarks.firstOrNull { it.id == trackId } ?: return
+        val nextUse = !target.useSilhouetteMask
+        pushUndo()
+        _uiState.update { cur ->
+            cur.copy(
+                watermarks = cur.watermarks.map {
+                    if (it.id == trackId) {
+                        it.copy(
+                            useSilhouetteMask = nextUse,
+                            isAnalyzingSilhouette = nextUse && it.silhouetteMask == null
+                        )
+                    } else it
+                }
+            )
+        }
+        if (nextUse && target.silhouetteMask == null) {
+            extractSilhouetteForTrack(trackId, st.playheadMs)
         }
     }
 
@@ -639,7 +735,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         pushUndo()
         _uiState.update { s ->
-            s.copy(watermarks = s.watermarks.map { if (it.id == trackId) it.copy(activeIntervals = intervals) else it })
+            s.copy(
+                watermarks = s.watermarks.map {
+                    if (it.id == trackId) {
+                        it.copy(
+                            activeIntervals = intervals,
+                            silhouetteMask = null,
+                            isAnalyzingSilhouette = it.useSilhouetteMask
+                        )
+                    } else it
+                }
+            )
+        }
+        val updated = _uiState.value.watermarks.firstOrNull { it.id == trackId }
+        if (updated != null && updated.useSilhouetteMask) {
+            extractSilhouetteForTrack(trackId, cur)
         }
     }
 
@@ -659,6 +769,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteWatermark(trackId: Long) {
+        silhouetteJobs.remove(trackId)?.cancel()
         pushUndo()
         _uiState.update { st ->
             val next = st.watermarks.filterNot { it.id == trackId }

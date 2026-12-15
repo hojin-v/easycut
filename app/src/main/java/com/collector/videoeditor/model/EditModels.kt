@@ -140,8 +140,98 @@ data class TimeInterval(
 )
 
 /**
- * Fixed-region watermark mask definition with optional active time interval.
- * Zero AI/tracking overhead — runs at full hardware codec speed!
+ * Pixel-accurate fixed-position watermark silhouette extracted inside a user-defined box.
+ * Restricts masking strictly to the watermark pixels (+ tiny anti-aliasing margin),
+ * leaving surrounding clean background pixels inside the box 100% untouched.
+ */
+data class WatermarkSilhouetteMask(
+    val normX: Float,
+    val normY: Float,
+    val normW: Float,
+    val normH: Float,
+    val width: Int,
+    val height: Int,
+    val binaryMask: ByteArray,
+    val featherMask: ByteArray,
+    val coverageRatio: Float
+) {
+    /**
+     * Rotates this display-oriented silhouette mask into coded buffer coordinates matching [rotation].
+     */
+    fun toCodedOrientation(rotation: Int): WatermarkSilhouetteMask {
+        val normRot = ((rotation % 360) + 360) % 360
+        if (normRot == 0) return this
+        val w = width
+        val h = height
+        val (nx, ny) = when (normRot) {
+            90 -> Pair(normY, 1f - normX - normW)
+            180 -> Pair(1f - normX - normW, 1f - normY - normH)
+            270 -> Pair(1f - normY - normH, normX)
+            else -> Pair(normX, normY)
+        }
+        val (nw, nh) = if (normRot == 90 || normRot == 270) Pair(normH, normW) else Pair(normW, normH)
+        val cw = if (normRot == 90 || normRot == 270) h else w
+        val ch = if (normRot == 90 || normRot == 270) w else h
+        val rotBin = ByteArray(cw * ch)
+        val rotFea = ByteArray(cw * ch)
+        for (y in 0 until h) {
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val srcIdx = rowOff + x
+                val dstIdx = when (normRot) {
+                    90 -> ((w - 1 - x) * cw + y)
+                    180 -> ((h - 1 - y) * cw + (w - 1 - x))
+                    270 -> (x * cw + (h - 1 - y))
+                    else -> srcIdx
+                }
+                rotBin[dstIdx] = binaryMask[srcIdx]
+                rotFea[dstIdx] = featherMask[srcIdx]
+            }
+        }
+        return WatermarkSilhouetteMask(
+            normX = nx.coerceIn(0f, 0.999f),
+            normY = ny.coerceIn(0f, 0.999f),
+            normW = nw.coerceIn(0.001f, 1f - nx.coerceIn(0f, 0.999f)),
+            normH = nh.coerceIn(0.001f, 1f - ny.coerceIn(0f, 0.999f)),
+            width = cw,
+            height = ch,
+            binaryMask = rotBin,
+            featherMask = rotFea,
+            coverageRatio = coverageRatio
+        )
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is WatermarkSilhouetteMask) return false
+        return normX == other.normX &&
+            normY == other.normY &&
+            normW == other.normW &&
+            normH == other.normH &&
+            width == other.width &&
+            height == other.height &&
+            coverageRatio == other.coverageRatio &&
+            binaryMask.contentEquals(other.binaryMask) &&
+            featherMask.contentEquals(other.featherMask)
+    }
+
+    override fun hashCode(): Int {
+        var r = normX.hashCode()
+        r = 31 * r + normY.hashCode()
+        r = 31 * r + normW.hashCode()
+        r = 31 * r + normH.hashCode()
+        r = 31 * r + width
+        r = 31 * r + height
+        r = 31 * r + coverageRatio.hashCode()
+        r = 31 * r + binaryMask.contentHashCode()
+        r = 31 * r + featherMask.contentHashCode()
+        return r
+    }
+}
+
+/**
+ * Fixed-region watermark mask definition with optional active time interval and
+ * pixel-accurate silhouette mask for minimal-area removal.
  */
 data class WatermarkTrack(
     val id: Long,
@@ -151,9 +241,12 @@ data class WatermarkTrack(
     val normW: Float,
     val normH: Float,
     val activeIntervals: List<TimeInterval> = emptyList(),
-    val removalMode: RemovalMode = RemovalMode.BLUR_COVER,
+    val removalMode: RemovalMode = RemovalMode.AMBIENT_COVER,
     val mosaicBlockSize: Int = 16,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val useSilhouetteMask: Boolean = true,
+    val silhouetteMask: WatermarkSilhouetteMask? = null,
+    val isAnalyzingSilhouette: Boolean = false
 ) {
     /**
      * O(1) active check returning normalized top-left (x, y) if active at [timeMs].

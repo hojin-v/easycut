@@ -49,11 +49,17 @@ class LiveWatermarkPreviewer(
         val outOverlay = if (toggle) overlayA else overlayB
         outOverlay.eraseColor(Color.TRANSPARENT)
 
-        for ((track, pos) in activeAtTime) {
-            val wmX = (pos.first * previewW).roundToInt().coerceIn(0, previewW - 8)
-            val wmY = (pos.second * previewH).roundToInt().coerceIn(0, previewH - 8)
-            val wmW = (track.normW * previewW).roundToInt().coerceIn(8, previewW - wmX)
-            val wmH = (track.normH * previewH).roundToInt().coerceIn(8, previewH - wmY)
+        for ((track, _) in activeAtTime) {
+            val sil = if (track.useSilhouetteMask) track.silhouetteMask else null
+            val useNx = sil?.normX ?: track.normX
+            val useNy = sil?.normY ?: track.normY
+            val useNw = sil?.normW ?: track.normW
+            val useNh = sil?.normH ?: track.normH
+
+            val wmX = (useNx * previewW).roundToInt().coerceIn(0, previewW - 8)
+            val wmY = (useNy * previewH).roundToInt().coerceIn(0, previewH - 8)
+            val wmW = (useNw * previewW).roundToInt().coerceIn(8, previewW - wmX)
+            val wmH = (useNh * previewH).roundToInt().coerceIn(8, previewH - wmY)
 
             val pad = max(12, (max(wmW, wmH) * 0.20f).roundToInt()).coerceAtMost(28)
             val rx = (wmX - pad).coerceAtLeast(0)
@@ -72,10 +78,29 @@ class LiveWatermarkPreviewer(
             val binMask = ByteArray(rw * rh)
             val lx = wmX - rx
             val ly = wmY - ry
-            for (y in ly until min(rh, ly + wmH)) {
-                val rowOff = y * rw
-                for (x in lx until min(rw, lx + wmW)) {
-                    binMask[rowOff + x] = 255.toByte()
+            val xEnd = min(rw, lx + wmW)
+            val yEnd = min(rh, ly + wmH)
+            val effW = (xEnd - lx).coerceAtLeast(1)
+            val effH = (yEnd - ly).coerceAtLeast(1)
+
+            if (sil != null && sil.width > 0 && sil.height > 0 && sil.binaryMask.size >= sil.width * sil.height) {
+                for (y in ly until yEnd) {
+                    val sy = (((y - ly) + 0.5f) * sil.height / effH.toFloat()).toInt().coerceIn(0, sil.height - 1)
+                    val srcRow = sy * sil.width
+                    val dstRow = y * rw
+                    for (x in lx until xEnd) {
+                        val sx = (((x - lx) + 0.5f) * sil.width / effW.toFloat()).toInt().coerceIn(0, sil.width - 1)
+                        if ((sil.binaryMask[srcRow + sx].toInt() and 0xFF) >= 128) {
+                            binMask[dstRow + x] = 255.toByte()
+                        }
+                    }
+                }
+            } else {
+                for (y in ly until yEnd) {
+                    val rowOff = y * rw
+                    for (x in lx until xEnd) {
+                        binMask[rowOff + x] = 255.toByte()
+                    }
                 }
             }
 

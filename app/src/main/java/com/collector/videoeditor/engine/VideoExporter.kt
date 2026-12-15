@@ -422,23 +422,26 @@ object VideoExporter {
     }
 
     /**
-     * Converts normalized display watermark coordinates into coded buffer coordinates when video is rotated.
+     * Converts normalized display watermark coordinates (and any extracted silhouette mask)
+     * into coded buffer coordinates when video is rotated.
      */
     private fun mapTrackToCodedCoords(track: WatermarkTrack, rotation: Int): WatermarkTrack {
-        if (rotation == 0) return track
-        fun mapPoint(nx: Float, ny: Float, nw: Float, nh: Float): Pair<Float, Float> = when (rotation) {
+        val normRot = ((rotation % 360) + 360) % 360
+        if (normRot == 0) return track
+        fun mapPoint(nx: Float, ny: Float, nw: Float, nh: Float): Pair<Float, Float> = when (normRot) {
             90 -> Pair(ny, 1f - nx - nw)
             180 -> Pair(1f - nx - nw, 1f - ny - nh)
             270 -> Pair(1f - ny - nh, nx)
             else -> Pair(nx, ny)
         }
         val (cx, cy) = mapPoint(track.normX, track.normY, track.normW, track.normH)
-        val (cw, ch) = if (rotation == 90 || rotation == 270) Pair(track.normH, track.normW) else Pair(track.normW, track.normH)
+        val (cw, ch) = if (normRot == 90 || normRot == 270) Pair(track.normH, track.normW) else Pair(track.normW, track.normH)
         return track.copy(
             normX = cx.coerceIn(0f, 0.99f),
             normY = cy.coerceIn(0f, 0.99f),
             normW = cw.coerceIn(0.01f, 1f),
-            normH = ch.coerceIn(0.01f, 1f)
+            normH = ch.coerceIn(0.01f, 1f),
+            silhouetteMask = track.silhouetteMask?.toCodedOrientation(normRot)
         )
     }
 
@@ -1188,7 +1191,41 @@ object VideoExporter {
         val outW = codedCrop.width
         val outH = codedCrop.height
         val targetBitrate = computeTargetBitrateBps(video, crop, config)
-        val codedTracks = activeWatermarks.map { mapTrackToCodedCoords(it, video.rotation) }
+
+        // Ensure every silhouette-enabled watermark has an extracted pixel-accurate silhouette before export!
+        val resolvedWatermarks = if (activeWatermarks.any { it.useSilhouetteMask && it.silhouetteMask == null }) {
+            onProgress(
+                ExportProgress(
+                    fraction = 0.01f,
+                    stageLabel = "고정 워터마크 형태 정밀 분석 중...",
+                    elapsedMs = System.currentTimeMillis() - startWall
+                )
+            )
+            activeWatermarks.map { track ->
+                coroutineContext.ensureActive()
+                if (track.useSilhouetteMask && track.silhouetteMask == null) {
+                    val sil = try {
+                        WatermarkSilhouetteExtractor.extract(
+                            context = context,
+                            video = video,
+                            track = track,
+                            keptSegments = keptSegments
+                        )
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Silhouette extraction skipped for track #${track.id}: ${e.message}")
+                        null
+                    }
+                    track.copy(silhouetteMask = sil)
+                } else {
+                    track
+                }
+            }
+        } else {
+            activeWatermarks
+        }
+        val codedTracks = resolvedWatermarks.map { mapTrackToCodedCoords(it, video.rotation) }
 
         Log.i(
             TAG,

@@ -35,10 +35,16 @@ class WatermarkMasker(
     private val roiCache = HashMap<Long, CachedRoi>()
 
     private fun getRoi(track: WatermarkTrack): CachedRoi = roiCache.getOrPut(track.id) {
-        val wmX = (track.normX * frameW).roundToInt().coerceIn(0, (frameW - 8).coerceAtLeast(0))
-        val wmY = (track.normY * frameH).roundToInt().coerceIn(0, (frameH - 8).coerceAtLeast(0))
-        val wmW = (track.normW * frameW).roundToInt().coerceIn(8, (frameW - wmX).coerceAtLeast(8))
-        val wmH = (track.normH * frameH).roundToInt().coerceIn(8, (frameH - wmY).coerceAtLeast(8))
+        val sil = if (track.useSilhouetteMask) track.silhouetteMask else null
+        val useNx = sil?.normX ?: track.normX
+        val useNy = sil?.normY ?: track.normY
+        val useNw = sil?.normW ?: track.normW
+        val useNh = sil?.normH ?: track.normH
+
+        val wmX = (useNx * frameW).roundToInt().coerceIn(0, (frameW - 8).coerceAtLeast(0))
+        val wmY = (useNy * frameH).roundToInt().coerceIn(0, (frameH - 8).coerceAtLeast(0))
+        val wmW = (useNw * frameW).roundToInt().coerceIn(8, (frameW - wmX).coerceAtLeast(8))
+        val wmH = (useNh * frameH).roundToInt().coerceIn(8, (frameH - wmY).coerceAtLeast(8))
 
         val pad = max(20, (max(wmW, wmH) * 0.20f).roundToInt()).coerceAtMost(56)
         val rx = ((wmX - pad).coerceAtLeast(0)) and 1.inv()
@@ -53,15 +59,32 @@ class WatermarkMasker(
         val ly = (wmY - ry).coerceIn(0, rh - 1)
         val xEnd = min(rw, lx + wmW)
         val yEnd = min(rh, ly + wmH)
-        for (y in ly until yEnd) {
-            val rowOff = y * rw
-            for (x in lx until xEnd) {
-                binMask[rowOff + x] = 255.toByte()
+        val effW = (xEnd - lx).coerceAtLeast(1)
+        val effH = (yEnd - ly).coerceAtLeast(1)
+
+        if (sil != null && sil.width > 0 && sil.height > 0 && sil.binaryMask.size >= sil.width * sil.height) {
+            for (y in ly until yEnd) {
+                val sy = (((y - ly) + 0.5f) * sil.height / effH.toFloat()).toInt().coerceIn(0, sil.height - 1)
+                val srcRow = sy * sil.width
+                val dstRow = y * rw
+                for (x in lx until xEnd) {
+                    val sx = (((x - lx) + 0.5f) * sil.width / effW.toFloat()).toInt().coerceIn(0, sil.width - 1)
+                    if ((sil.binaryMask[srcRow + sx].toInt() and 0xFF) >= 128) {
+                        binMask[dstRow + x] = 255.toByte()
+                    }
+                }
+            }
+        } else {
+            for (y in ly until yEnd) {
+                val rowOff = y * rw
+                for (x in lx until xEnd) {
+                    binMask[rowOff + x] = 255.toByte()
+                }
             }
         }
 
         val featherMask = ByteArray(rw * rh)
-        NativeEngine.nativeBuildFeatherMask(binMask, rw, rh, 4, featherMask)
+        NativeEngine.nativeBuildFeatherMask(binMask, rw, rh, if (sil != null) 2 else 3, featherMask)
 
         CachedRoi(rx, ry, rw, rh, binMask, featherMask, ByteArray(rw * rh * 3))
     }
