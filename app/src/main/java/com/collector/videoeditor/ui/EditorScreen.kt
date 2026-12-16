@@ -775,7 +775,6 @@ fun EditorScreen(
                 onSelectTrack = viewModel::selectWatermark,
                 onUpdateMode = viewModel::updateWatermarkMode,
                 onUpdateMosaicSize = viewModel::updateWatermarkMosaicSize,
-                onToggleSilhouetteMode = viewModel::toggleWatermarkSilhouetteMode,
                 onApplyIntervalPreset = viewModel::applyWatermarkIntervalPreset,
                 onToggleEnabled = viewModel::toggleWatermarkEnabled,
                 onDeleteTrack = viewModel::deleteWatermark

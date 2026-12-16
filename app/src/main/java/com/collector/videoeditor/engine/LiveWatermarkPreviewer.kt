@@ -49,19 +49,14 @@ class LiveWatermarkPreviewer(
         val outOverlay = if (toggle) overlayA else overlayB
         outOverlay.eraseColor(Color.TRANSPARENT)
 
+        val frameMaxDim = max(previewW, previewH).coerceAtLeast(1)
         for ((track, _) in activeAtTime) {
-            val sil = if (track.useSilhouetteMask) track.silhouetteMask else null
-            val useNx = sil?.normX ?: track.normX
-            val useNy = sil?.normY ?: track.normY
-            val useNw = sil?.normW ?: track.normW
-            val useNh = sil?.normH ?: track.normH
+            val wmX = (track.normX * previewW).roundToInt().coerceIn(0, previewW - 8)
+            val wmY = (track.normY * previewH).roundToInt().coerceIn(0, previewH - 8)
+            val wmW = (track.normW * previewW).roundToInt().coerceIn(8, previewW - wmX)
+            val wmH = (track.normH * previewH).roundToInt().coerceIn(8, previewH - wmY)
 
-            val wmX = (useNx * previewW).roundToInt().coerceIn(0, previewW - 8)
-            val wmY = (useNy * previewH).roundToInt().coerceIn(0, previewH - 8)
-            val wmW = (useNw * previewW).roundToInt().coerceIn(8, previewW - wmX)
-            val wmH = (useNh * previewH).roundToInt().coerceIn(8, previewH - wmY)
-
-            val pad = max(12, (max(wmW, wmH) * 0.20f).roundToInt()).coerceAtMost(28)
+            val pad = SoftWatermarkMask.computeRoiPaddingPx(wmW, wmH, frameMaxDim)
             val rx = (wmX - pad).coerceAtLeast(0)
             val ry = (wmY - pad).coerceAtLeast(0)
             val rRight = (wmX + wmW + pad).coerceAtMost(previewW)
@@ -76,36 +71,23 @@ class LiveWatermarkPreviewer(
             }
 
             val binMask = ByteArray(rw * rh)
-            val lx = wmX - rx
-            val ly = wmY - ry
-            val xEnd = min(rw, lx + wmW)
-            val yEnd = min(rh, ly + wmH)
-            val effW = (xEnd - lx).coerceAtLeast(1)
-            val effH = (yEnd - ly).coerceAtLeast(1)
-
-            if (sil != null && sil.width > 0 && sil.height > 0 && sil.binaryMask.size >= sil.width * sil.height) {
-                for (y in ly until yEnd) {
-                    val sy = (((y - ly) + 0.5f) * sil.height / effH.toFloat()).toInt().coerceIn(0, sil.height - 1)
-                    val srcRow = sy * sil.width
-                    val dstRow = y * rw
-                    for (x in lx until xEnd) {
-                        val sx = (((x - lx) + 0.5f) * sil.width / effW.toFloat()).toInt().coerceIn(0, sil.width - 1)
-                        if ((sil.binaryMask[srcRow + sx].toInt() and 0xFF) >= 128) {
-                            binMask[dstRow + x] = 255.toByte()
-                        }
-                    }
-                }
-            } else {
-                for (y in ly until yEnd) {
-                    val rowOff = y * rw
-                    for (x in lx until xEnd) {
-                        binMask[rowOff + x] = 255.toByte()
-                    }
-                }
-            }
-
             val featherMask = ByteArray(rw * rh)
-            NativeEngine.nativeBuildFeatherMask(binMask, rw, rh, 2, featherMask)
+            val lx = (wmX - rx).coerceIn(0, rw - 1)
+            val ly = (wmY - ry).coerceIn(0, rh - 1)
+            val effW = min(wmW, rw - lx).coerceAtLeast(2)
+            val effH = min(wmH, rh - ly).coerceAtLeast(2)
+
+            SoftWatermarkMask.buildSoftRoundedRectMasks(
+                roiW = rw,
+                roiH = rh,
+                boxLeft = lx,
+                boxTop = ly,
+                boxW = effW,
+                boxH = effH,
+                frameMaxDim = frameMaxDim,
+                outBinaryMask = binMask,
+                outFeatherMask = featherMask
+            )
 
             when (track.removalMode) {
                 RemovalMode.BLUR_COVER -> {

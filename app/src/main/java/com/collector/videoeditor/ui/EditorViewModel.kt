@@ -9,7 +9,6 @@ import androidx.lifecycle.viewModelScope
 import com.collector.videoeditor.engine.ThumbnailStripLoader
 import com.collector.videoeditor.engine.VideoExporter
 import com.collector.videoeditor.engine.VideoProbe
-import com.collector.videoeditor.engine.WatermarkSilhouetteExtractor
 import com.collector.videoeditor.model.AspectRatioPreset
 import com.collector.videoeditor.model.CropRect
 import com.collector.videoeditor.model.EditedTimelineMapper
@@ -25,7 +24,6 @@ import com.collector.videoeditor.model.WatermarkTrack
 import com.collector.videoeditor.service.ExportJobManager
 import com.collector.videoeditor.service.ExportRequest
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,6 +112,61 @@ enum class MaskIntervalPreset {
     UNTIL_CURRENT
 }
 
+internal object TimelineSplitLogic {
+    private const val MIN_SPLIT_MARGIN_MS = 150L
+
+    /**
+     * Splits [baseSegments] at the yellow trim control bar positions ([selectionStartMs], [selectionEndMs]).
+     * - Whenever either handle has been positioned away from the full-video edges (0..durationMs),
+     *   splitting uses ONLY the control bar handle positions (ignoring [playheadMs]).
+     * - Only when both handles are untouched at the full-video edges does it fall back to [playheadMs].
+     * Returns the updated list of segments, or null if no segment could be split.
+     */
+    fun computeSplitSegments(
+        baseSegments: List<TimelineSegment>,
+        durationMs: Long,
+        selectionStartMs: Long,
+        selectionEndMs: Long,
+        playheadMs: Long,
+        nextId: () -> Long
+    ): List<TimelineSegment>? {
+        if (baseSegments.isEmpty() || durationMs <= 0L) return null
+        val selS = selectionStartMs.coerceIn(0L, durationMs)
+        val selE = selectionEndMs.coerceIn(selS, durationMs)
+        val handlesAtFullEdges = selS <= MIN_SPLIT_MARGIN_MS && selE >= durationMs - MIN_SPLIT_MARGIN_MS
+
+        val splitPoints: List<Long> = if (!handlesAtFullEdges) {
+            listOf(selS, selE).distinct().sorted()
+        } else {
+            listOf(playheadMs.coerceIn(0L, durationMs))
+        }
+
+        var current = baseSegments.map { seg ->
+            if (seg.id < 0L) seg.copy(id = nextId()) else seg
+        }
+        var didSplit = false
+
+        for (t in splitPoints) {
+            val target = current.firstOrNull {
+                t > it.startMs + MIN_SPLIT_MARGIN_MS && t < it.endMs - MIN_SPLIT_MARGIN_MS
+            } ?: continue
+            val next = ArrayList<TimelineSegment>(current.size + 1)
+            for (seg in current) {
+                if (seg.id == target.id) {
+                    next.add(TimelineSegment(nextId(), seg.startMs, t, seg.keep))
+                    next.add(TimelineSegment(nextId(), t, seg.endMs, seg.keep))
+                    didSplit = true
+                } else {
+                    next.add(seg)
+                }
+            }
+            current = next
+        }
+
+        return if (didSplit) current else null
+    }
+}
+
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "EditorViewModel"
@@ -126,7 +179,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val maskIdGen = AtomicLong(1L)
     private val undoStack = ArrayDeque<EditSnapshot>()
     private val redoStack = ArrayDeque<EditSnapshot>()
-    private val silhouetteJobs = HashMap<Long, Job>()
 
     init {
         // Observe process-wide foreground service export state so re-opening app always shows live progress/result!
@@ -180,8 +232,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeVideo() {
-        silhouetteJobs.values.forEach { it.cancel() }
-        silhouetteJobs.clear()
         _uiState.value = EditorUiState(
             isExporting = ExportJobManager.state.value.isExporting,
             exportProgress = ExportJobManager.state.value.progress
@@ -366,7 +416,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val selE = st.selectionEndMs.coerceIn(selS, dur)
         if (selE - selS < 200L) return
 
-        val baseSegs = st.effectiveSegments
+        val baseSegs = if (st.isDirectTrimMode) st.segments else st.effectiveSegments
         val split = splitSegmentsByRange(baseSegs, selS, selE, markInsideKeep = false)
         if (split.filter { it.keep }.sumOf { it.durationMs } < 200L) {
             _uiState.update { it.copy(errorMessage = "최소 1개 이상의 유지 구간이 필요합니다.") }
@@ -399,21 +449,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun splitAtPlayhead() {
         val st = _uiState.value
-        val t = st.playheadMs
-        val baseSegs = st.effectiveSegments.map { seg ->
-            if (seg.id < 0L) seg.copy(id = segIdGen.getAndIncrement()) else seg
-        }
-        val target = baseSegs.firstOrNull { t > it.startMs + 150L && t < it.endMs - 150L } ?: return
+        val dur = st.video?.durationMs ?: return
+        val baseSegs = if (st.isDirectTrimMode) st.segments else st.effectiveSegments
+        val out = TimelineSplitLogic.computeSplitSegments(
+            baseSegments = baseSegs,
+            durationMs = dur,
+            selectionStartMs = st.selectionStartMs,
+            selectionEndMs = st.selectionEndMs,
+            playheadMs = st.playheadMs,
+            nextId = { segIdGen.getAndIncrement() }
+        ) ?: return
         pushUndo()
-        val out = ArrayList<TimelineSegment>()
-        for (seg in baseSegs) {
-            if (seg.id == target.id) {
-                out.add(TimelineSegment(segIdGen.getAndIncrement(), seg.startMs, t, seg.keep))
-                out.add(TimelineSegment(segIdGen.getAndIncrement(), t, seg.endMs, seg.keep))
-            } else {
-                out.add(seg)
-            }
-        }
         _uiState.update { it.copy(segments = out, isDirectTrimMode = false) }
     }
 
@@ -569,19 +615,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Instant (0ms) fixed-region watermark mask commit + fast background silhouette extraction
-     * (~250ms) so masking applies ONLY to the fixed-position watermark instead of the whole rectangle!
+     * Instant (0ms) fixed-region watermark mask commit with soft rounded-border feathering!
      */
     fun confirmManualWatermarkBox() {
         val st = _uiState.value
         val r = st.manualBoxRect
         val editId = st.editingWatermarkId
-        val refTimeMs = st.playheadMs
 
         pushUndo()
-        val targetId: Long
         if (editId != null) {
-            targetId = editId
             _uiState.update { cur ->
                 cur.copy(
                     watermarks = cur.watermarks.map { t ->
@@ -591,8 +633,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                                 normY = r.top,
                                 normW = r.width,
                                 normH = r.height,
+                                useSilhouetteMask = false,
                                 silhouetteMask = null,
-                                isAnalyzingSilhouette = t.useSilhouetteMask
+                                isAnalyzingSilhouette = false
                             )
                         } else t
                     },
@@ -602,7 +645,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         } else {
             val newId = maskIdGen.getAndIncrement()
-            targetId = newId
             val track = WatermarkTrack(
                 id = newId,
                 label = "영역 #${st.watermarks.size + 1}",
@@ -614,9 +656,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 removalMode = RemovalMode.AMBIENT_COVER,
                 mosaicBlockSize = 16,
                 enabled = true,
-                useSilhouetteMask = true,
+                useSilhouetteMask = false,
                 silhouetteMask = null,
-                isAnalyzingSilhouette = true
+                isAnalyzingSilhouette = false
             )
             _uiState.update { cur ->
                 cur.copy(
@@ -627,83 +669,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     exportConfig = cur.exportConfig.copy(losslessStreamCopy = false)
                 )
             }
-        }
-
-        val updated = _uiState.value.watermarks.firstOrNull { it.id == targetId }
-        if (updated != null && updated.useSilhouetteMask) {
-            extractSilhouetteForTrack(targetId, refTimeMs)
-        }
-    }
-
-    private fun extractSilhouetteForTrack(trackId: Long, referenceTimeMs: Long?) {
-        val st = _uiState.value
-        val video = st.video ?: return
-        val track = st.watermarks.firstOrNull { it.id == trackId } ?: return
-        val keptSegs = st.effectiveSegments
-
-        silhouetteJobs[trackId]?.cancel()
-        _uiState.update { cur ->
-            cur.copy(
-                watermarks = cur.watermarks.map {
-                    if (it.id == trackId) it.copy(isAnalyzingSilhouette = true) else it
-                }
-            )
-        }
-        val expectedBox = QuadCoords(track.normX, track.normY, track.normW, track.normH)
-        val expectedIntervals = track.activeIntervals
-
-        silhouetteJobs[trackId] = viewModelScope.launch {
-            val extracted = try {
-                WatermarkSilhouetteExtractor.extract(
-                    context = getApplication(),
-                    video = video,
-                    track = track,
-                    keptSegments = keptSegs,
-                    referenceTimeMs = referenceTimeMs
-                )
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                Log.w(TAG, "Background silhouette extraction failed for #$trackId: ${e.message}")
-                null
-            }
-
-            _uiState.update { cur ->
-                cur.copy(
-                    watermarks = cur.watermarks.map { t ->
-                        if (t.id == trackId &&
-                            QuadCoords(t.normX, t.normY, t.normW, t.normH) == expectedBox &&
-                            t.activeIntervals == expectedIntervals
-                        ) {
-                            t.copy(silhouetteMask = extracted, isAnalyzingSilhouette = false)
-                        } else t
-                    }
-                )
-            }
-        }
-    }
-
-    private data class QuadCoords(val x: Float, val y: Float, val w: Float, val h: Float)
-
-    fun toggleWatermarkSilhouetteMode(trackId: Long) {
-        val st = _uiState.value
-        val target = st.watermarks.firstOrNull { it.id == trackId } ?: return
-        val nextUse = !target.useSilhouetteMask
-        pushUndo()
-        _uiState.update { cur ->
-            cur.copy(
-                watermarks = cur.watermarks.map {
-                    if (it.id == trackId) {
-                        it.copy(
-                            useSilhouetteMask = nextUse,
-                            isAnalyzingSilhouette = nextUse && it.silhouetteMask == null
-                        )
-                    } else it
-                }
-            )
-        }
-        if (nextUse && target.silhouetteMask == null) {
-            extractSilhouetteForTrack(trackId, st.playheadMs)
         }
     }
 
@@ -737,19 +702,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { s ->
             s.copy(
                 watermarks = s.watermarks.map {
-                    if (it.id == trackId) {
-                        it.copy(
-                            activeIntervals = intervals,
-                            silhouetteMask = null,
-                            isAnalyzingSilhouette = it.useSilhouetteMask
-                        )
-                    } else it
+                    if (it.id == trackId) it.copy(activeIntervals = intervals) else it
                 }
             )
-        }
-        val updated = _uiState.value.watermarks.firstOrNull { it.id == trackId }
-        if (updated != null && updated.useSilhouetteMask) {
-            extractSilhouetteForTrack(trackId, cur)
         }
     }
 
@@ -769,7 +724,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteWatermark(trackId: Long) {
-        silhouetteJobs.remove(trackId)?.cancel()
         pushUndo()
         _uiState.update { st ->
             val next = st.watermarks.filterNot { it.id == trackId }

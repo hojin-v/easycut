@@ -244,7 +244,7 @@ data class WatermarkTrack(
     val removalMode: RemovalMode = RemovalMode.AMBIENT_COVER,
     val mosaicBlockSize: Int = 16,
     val enabled: Boolean = true,
-    val useSilhouetteMask: Boolean = true,
+    val useSilhouetteMask: Boolean = false,
     val silhouetteMask: WatermarkSilhouetteMask? = null,
     val isAnalyzingSilhouette: Boolean = false
 ) {

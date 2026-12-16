@@ -49,8 +49,6 @@ import kotlin.math.roundToInt
 object GpuVideoTranscoder {
     private const val TAG = "GpuVideoTranscoder"
     private const val MAX_MASKS = 8
-    private const val MASK_SLOT_W = 256
-    private const val MASK_SLOT_H = 192
     private const val EGL_RECORDABLE_ANDROID = 0x3142
 
     private const val VERTEX_SHADER = """
@@ -78,17 +76,14 @@ object GpuVideoTranscoder {
         #endif
 
         uniform samplerExternalOES sTexture;
-        uniform sampler2D uMaskAtlas;
         uniform mat4 uTexMatrix;
         uniform vec2 uTexelSize;     // (1.0/srcW, 1.0/srcH)
-        uniform vec4 uSafeBounds;    // (safeMinX, safeMinY, safeMaxX, safeMaxY) inside frame & crop with 2.5px margin
-        uniform float uAtlasSlots;   // number of vertical slots in uMaskAtlas (>= 1.0)
-        uniform vec2 uSlotTexel;     // (1.0/MASK_SLOT_W, 1.0/MASK_SLOT_H)
+        uniform vec2 uFrameSize;     // (srcW, srcH) in coded pixels
+        uniform vec4 uSafeBounds;    // (safeMinX, safeMinY, safeMaxX, safeMaxY) strictly inside frame & crop
         uniform int uMaskCount;
         uniform vec4 uMaskRect[8];   // (left, top, right, bottom) top-down normalized coded coords
         uniform int uMaskMode[8];    // 0=BLUR, 1=MOSAIC, 2=AMBIENT, 3=SOLID_DARK
         uniform vec2 uMaskBlock[8];  // mosaic cell size in UV
-        uniform float uMaskSlot[8];  // vertical slot index in uMaskAtlas
         varying vec2 vCodedUv;
 
         // Exact full-frame sample for base unmasked pixels (highp prevents fp16 edge-clamping into OES padding!)
@@ -106,153 +101,151 @@ object GpuVideoTranscoder {
             return texture2D(sTexture, st).rgb;
         }
 
-        // Returns vec2(featherAlpha, binaryMask) for mask slot at top-down coded UV `uv`.
-        vec2 sampleMask(vec2 uv, vec4 r, float slot) {
-            if (uv.x < r.x || uv.x > r.z || uv.y < r.y || uv.y > r.w) {
-                return vec2(0.0, 0.0);
-            }
-            vec2 boxSize = max(vec2(0.0005), r.zw - r.xy);
-            vec2 muv = (uv - r.xy) / boxSize;
-            vec2 halfSt = uSlotTexel * 0.5;
-            vec2 cmuv = clamp(muv, halfSt, vec2(1.0) - halfSt);
-            float av = (slot + cmuv.y) / uAtlasSlots;
-            return texture2D(uMaskAtlas, vec2(cmuv.x, av)).rg;
+        // Smooth 6-tap (2 depth rings x 3 parallel taps) clean exterior sample along a vertical edge.
+        vec3 sampleVerticalEdge(float edgeX, float outDirX, float yUv, float spanY, float outStepX) {
+            float x1 = edgeX + outDirX * outStepX;
+            float x2 = edgeX + outDirX * (outStepX * 2.2);
+            vec3 acc = vec3(0.0);
+            acc += sampleTdSafe(vec2(x1, yUv - spanY)) * 0.14;
+            acc += sampleTdSafe(vec2(x1, yUv))         * 0.26;
+            acc += sampleTdSafe(vec2(x1, yUv + spanY)) * 0.14;
+            acc += sampleTdSafe(vec2(x2, yUv - spanY)) * 0.12;
+            acc += sampleTdSafe(vec2(x2, yUv))         * 0.22;
+            acc += sampleTdSafe(vec2(x2, yUv + spanY)) * 0.12;
+            return acc;
         }
 
-        // Marches along unit direction `dir` (in pixel space) from `rayOrigin` to find the nearest
-        // 100% clean background pixel outside the silhouette mask and strictly inside `uSafeBounds`.
-        // Returns vec4(cleanRgb * weight, weight); returns vec4(0.0) if ray exits safe frame/crop bounds first.
-        vec4 traceCleanRay(vec2 rayOrigin, vec2 dir, vec4 r, float slot) {
-            vec2 stepUnit = dir * uTexelSize;
-            vec2 perpUnit = vec2(-dir.y, dir.x) * uTexelSize * 1.5;
-            float distPx = 1.5;
-            float hitDist = -1.0;
-            vec2 hitUv = rayOrigin;
-
-            for (int s = 0; s < 14; s++) {
-                vec2 p = rayOrigin + stepUnit * distPx;
-                if (p.x < uSafeBounds.x || p.x > uSafeBounds.z || p.y < uSafeBounds.y || p.y > uSafeBounds.w) {
-                    return vec4(0.0);
-                }
-                vec2 m = sampleMask(p, r, slot);
-                if (m.x < 0.05 && m.y < 0.05) {
-                    hitDist = distPx;
-                    hitUv = p;
-                    break;
-                }
-                distPx = distPx * 1.36 + 1.0;
-            }
-
-            // Analytical bounding-box exit fallback for very large solid masks (4K/8K)
-            if (hitDist < 0.0) {
-                float tx = 1e6;
-                float ty = 1e6;
-                if (stepUnit.x > 1e-6) tx = (r.z - rayOrigin.x) / stepUnit.x;
-                else if (stepUnit.x < -1e-6) tx = (r.x - rayOrigin.x) / stepUnit.x;
-                if (stepUnit.y > 1e-6) ty = (r.w - rayOrigin.y) / stepUnit.y;
-                else if (stepUnit.y < -1e-6) ty = (r.y - rayOrigin.y) / stepUnit.y;
-                float exitPx = min(tx, ty) + 2.5;
-                vec2 p = rayOrigin + stepUnit * exitPx;
-                if (p.x < uSafeBounds.x || p.x > uSafeBounds.z || p.y < uSafeBounds.y || p.y > uSafeBounds.w) {
-                    return vec4(0.0);
-                }
-                hitDist = max(exitPx, 1.5);
-                hitUv = p;
-            }
-
-            // Step 2px deeper into clean background if still clean & inside safe bounds (eliminates halo/ringing!)
-            vec2 nudged = hitUv + stepUnit * 2.0;
-            if (nudged.x >= uSafeBounds.x && nudged.x <= uSafeBounds.z &&
-                nudged.y >= uSafeBounds.y && nudged.y <= uSafeBounds.w) {
-                vec2 nm = sampleMask(nudged, r, slot);
-                if (nm.x < 0.05 && nm.y < 0.05) {
-                    hitUv = nudged;
-                }
-            }
-
-            // Clean 3-tap perpendicular micro-smooth (only includes verified clean in-bounds taps)
-            vec3 cAcc = sampleTdSafe(hitUv);
-            float cCnt = 1.0;
-            vec2 p1 = hitUv + perpUnit;
-            if (p1.x >= uSafeBounds.x && p1.x <= uSafeBounds.z &&
-                p1.y >= uSafeBounds.y && p1.y <= uSafeBounds.w) {
-                vec2 m1 = sampleMask(p1, r, slot);
-                if (m1.x < 0.05 && m1.y < 0.05) {
-                    cAcc += sampleTdSafe(p1);
-                    cCnt += 1.0;
-                }
-            }
-            vec2 p2 = hitUv - perpUnit;
-            if (p2.x >= uSafeBounds.x && p2.x <= uSafeBounds.z &&
-                p2.y >= uSafeBounds.y && p2.y <= uSafeBounds.w) {
-                vec2 m2 = sampleMask(p2, r, slot);
-                if (m2.x < 0.05 && m2.y < 0.05) {
-                    cAcc += sampleTdSafe(p2);
-                    cCnt += 1.0;
-                }
-            }
-
-            float w = 1.0 / (hitDist * hitDist + 4.0);
-            return vec4((cAcc / cCnt) * w, w);
+        // Smooth 6-tap (2 depth rings x 3 parallel taps) clean exterior sample along a horizontal edge.
+        vec3 sampleHorizontalEdge(float edgeY, float outDirY, float xUv, float spanX, float outStepY) {
+            float y1 = edgeY + outDirY * outStepY;
+            float y2 = edgeY + outDirY * (outStepY * 2.2);
+            vec3 acc = vec3(0.0);
+            acc += sampleTdSafe(vec2(xUv - spanX, y1)) * 0.14;
+            acc += sampleTdSafe(vec2(xUv,         y1)) * 0.26;
+            acc += sampleTdSafe(vec2(xUv + spanX, y1)) * 0.14;
+            acc += sampleTdSafe(vec2(xUv - spanX, y2)) * 0.12;
+            acc += sampleTdSafe(vec2(xUv,         y2)) * 0.22;
+            acc += sampleTdSafe(vec2(xUv + spanX, y2)) * 0.12;
+            return acc;
         }
 
         void main() {
             vec4 col = sampleTdBase(vCodedUv);
+            vec2 pPx = vCodedUv * uFrameSize;
+
             for (int i = 0; i < 8; i++) {
                 if (i >= uMaskCount) break;
                 vec4 r = uMaskRect[i];
-                if (vCodedUv.x >= r.x && vCodedUv.x <= r.z && vCodedUv.y >= r.y && vCodedUv.y <= r.w) {
-                    float slot = uMaskSlot[i];
-                    vec2 maskVal = sampleMask(vCodedUv, r, slot);
-                    float alpha = maskVal.x;
-                    if (alpha <= 0.004) continue;
+                vec2 boxMinPx = r.xy * uFrameSize;
+                vec2 boxMaxPx = r.zw * uFrameSize;
+                vec2 boxSizePx = max(vec2(2.0), boxMaxPx - boxMinPx);
+                float minDimPx = min(boxSizePx.x, boxSizePx.y);
 
-                    vec2 boxSize = max(vec2(0.002), r.zw - r.xy);
-                    int mode = uMaskMode[i];
-                    vec3 masked = col.rgb;
-
-                    if (mode == 0) {
-                        // BLUR_COVER: Wide 25-tap Gaussian-weighted blur strictly on silhouette pixels
-                        vec2 stepUv = max(uTexelSize * 4.5, min(boxSize * 0.08, uTexelSize * 12.0));
-                        vec3 acc = vec3(0.0);
-                        float wsum = 0.0;
-                        for (int dy = -2; dy <= 2; dy++) {
-                            for (int dx = -2; dx <= 2; dx++) {
-                                float w = exp(-0.22 * float(dx * dx + dy * dy));
-                                acc += sampleTdSafe(vCodedUv + vec2(float(dx), float(dy)) * stepUv) * w;
-                                wsum += w;
-                            }
-                        }
-                        masked = acc / wsum;
-                    } else if (mode == 1) {
-                        // MOSAIC: Crisp pixel-block quantization strictly on silhouette pixels
-                        vec2 blk = max(uMaskBlock[i], uTexelSize * 4.0);
-                        vec2 cellUv = (floor(vCodedUv / blk) + 0.5) * blk;
-                        masked = sampleTdSafe(cellUv);
-                    } else if (mode == 2) {
-                        // AMBIENT_COVER: 8-direction silhouette-aware clean-boundary Shepard fill!
-                        // Ignores frame/crop edges (zero black border bleed) and samples immediate clean
-                        // background around each watermark stroke (minimal degradation!).
-                        vec2 rayOrigin = clamp(vCodedUv, uSafeBounds.xy, uSafeBounds.zw);
-                        vec4 acc = vec4(0.0);
-                        acc += traceCleanRay(rayOrigin, vec2( 1.0,  0.0), r, slot);
-                        acc += traceCleanRay(rayOrigin, vec2(-1.0,  0.0), r, slot);
-                        acc += traceCleanRay(rayOrigin, vec2( 0.0,  1.0), r, slot);
-                        acc += traceCleanRay(rayOrigin, vec2( 0.0, -1.0), r, slot);
-                        acc += traceCleanRay(rayOrigin, vec2( 0.70710678,  0.70710678), r, slot);
-                        acc += traceCleanRay(rayOrigin, vec2(-0.70710678,  0.70710678), r, slot);
-                        acc += traceCleanRay(rayOrigin, vec2( 0.70710678, -0.70710678), r, slot);
-                        acc += traceCleanRay(rayOrigin, vec2(-0.70710678, -0.70710678), r, slot);
-                        if (acc.a > 1e-5) {
-                            masked = acc.rgb / acc.a;
-                        }
-                    } else {
-                        // SOLID_DARK
-                        masked = vec3(0.0706, 0.0706, 0.0863);
-                    }
-
-                    col.rgb = mix(col.rgb, masked, alpha);
+                // Smooth rounded-rectangle SDF with generous C2-continuous outward feather (no stark rectangle!)
+                float featherPx = clamp(minDimPx * 0.30, 8.0, 28.0);
+                if (pPx.x < boxMinPx.x - featherPx || pPx.x > boxMaxPx.x + featherPx ||
+                    pPx.y < boxMinPx.y - featherPx || pPx.y > boxMaxPx.y + featherPx) {
+                    continue;
                 }
+
+                float maxCornerR = max(1.0, minDimPx * 0.45);
+                float cornerR = clamp(minDimPx * 0.25, min(4.0, maxCornerR), maxCornerR);
+                vec2 centerPx = (boxMinPx + boxMaxPx) * 0.5;
+                vec2 halfPx = boxSizePx * 0.5;
+                vec2 q = abs(pPx - centerPx) - max(halfPx - vec2(cornerR), vec2(0.0));
+                float sdf = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - cornerR;
+                if (sdf >= featherPx) continue;
+
+                float t = clamp(1.0 - max(sdf, 0.0) / featherPx, 0.0, 1.0);
+                // Quintic smootherstep: zero derivative at both 0 and 1 -> invisible seamless feathering
+                float alpha = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+                if (alpha <= 0.003) continue;
+
+                vec2 boxSize = max(vec2(0.002), r.zw - r.xy);
+                int mode = uMaskMode[i];
+                vec3 masked = col.rgb;
+
+                if (mode == 0) {
+                    // BLUR_COVER: Wide 25-tap Gaussian-weighted blur clamped strictly inside safe frame bounds
+                    vec2 stepUv = max(uTexelSize * 4.5, min(boxSize * 0.085, uTexelSize * 12.0));
+                    vec3 acc = vec3(0.0);
+                    float wsum = 0.0;
+                    for (int dy = -2; dy <= 2; dy++) {
+                        for (int dx = -2; dx <= 2; dx++) {
+                            float w = exp(-0.22 * float(dx * dx + dy * dy));
+                            acc += sampleTdSafe(vCodedUv + vec2(float(dx), float(dy)) * stepUv) * w;
+                            wsum += w;
+                        }
+                    }
+                    masked = acc / wsum;
+                } else if (mode == 1) {
+                    // MOSAIC: Crisp pixel-block quantization with soft rounded-border feathering
+                    vec2 blk = max(uMaskBlock[i], uTexelSize * 4.0);
+                    vec2 cellUv = (floor(vCodedUv / blk) + 0.5) * blk;
+                    masked = sampleTdSafe(cellUv);
+                } else if (mode == 2) {
+                    // AMBIENT_COVER: Analytic C-infinity smooth 4-border pixel-space harmonic fill!
+                    // Zero raymarch layers/bands, zero frame-edge black bleed, zero black-bar contamination.
+                    float outBasePx = clamp(minDimPx * 0.14, 5.0, 18.0);
+                    float spanPx = clamp(minDimPx * 0.22, 4.0, 22.0);
+                    vec2 outUv = vec2(outBasePx) * uTexelSize;
+                    vec2 spanUv = vec2(spanPx) * uTexelSize;
+                    vec2 clampedUv = clamp(vCodedUv, r.xy, r.zw);
+
+                    bool hasL = (r.x - outUv.x) >= uSafeBounds.x;
+                    bool hasR = (r.z + outUv.x) <= uSafeBounds.z;
+                    bool hasT = (r.y - outUv.y) >= uSafeBounds.y;
+                    bool hasB = (r.w + outUv.y) <= uSafeBounds.w;
+
+                    vec3 cL = hasL ? sampleVerticalEdge(r.x, -1.0, clampedUv.y, spanUv.y, outUv.x) : vec3(0.0);
+                    vec3 cR = hasR ? sampleVerticalEdge(r.z,  1.0, clampedUv.y, spanUv.y, outUv.x) : vec3(0.0);
+                    vec3 cT = hasT ? sampleHorizontalEdge(r.y, -1.0, clampedUv.x, spanUv.x, outUv.y) : vec3(0.0);
+                    vec3 cB = hasB ? sampleHorizontalEdge(r.w,  1.0, clampedUv.x, spanUv.x, outUv.y) : vec3(0.0);
+
+                    // Reject pure-black letterbox/frame borders when adjacent sides belong to a non-black scene
+                    float lumL = hasL ? dot(cL, vec3(0.299, 0.587, 0.114)) : -1.0;
+                    float lumR = hasR ? dot(cR, vec3(0.299, 0.587, 0.114)) : -1.0;
+                    float lumT = hasT ? dot(cT, vec3(0.299, 0.587, 0.114)) : -1.0;
+                    float lumB = hasB ? dot(cB, vec3(0.299, 0.587, 0.114)) : -1.0;
+                    float maxLum = max(max(lumL, lumR), max(lumT, lumB));
+                    float nonDarkScene = step(0.12, maxLum);
+
+                    float gL = hasL ? mix(1.0, smoothstep(0.015, 0.055, lumL), nonDarkScene) : 0.0;
+                    float gR = hasR ? mix(1.0, smoothstep(0.015, 0.055, lumR), nonDarkScene) : 0.0;
+                    float gT = hasT ? mix(1.0, smoothstep(0.015, 0.055, lumT), nonDarkScene) : 0.0;
+                    float gB = hasB ? mix(1.0, smoothstep(0.015, 0.055, lumB), nonDarkScene) : 0.0;
+
+                    vec2 clampedPx = clamp(pPx, boxMinPx, boxMaxPx);
+                    float dL = clampedPx.x - boxMinPx.x;
+                    float dR = boxMaxPx.x - clampedPx.x;
+                    float dT = clampedPx.y - boxMinPx.y;
+                    float dB = boxMaxPx.y - clampedPx.y;
+                    float soft = max(minDimPx * 0.22, 6.0);
+                    float soft2 = soft * soft;
+
+                    float wL = gL / (dL * dL + soft2);
+                    float wR = gR / (dR * dR + soft2);
+                    float wT = gT / (dT * dT + soft2);
+                    float wB = gB / (dB * dB + soft2);
+                    float wTot = wL + wR + wT + wB;
+
+                    if (wTot > 1e-6) {
+                        masked = (cL * wL + cR * wR + cT * wT + cB * wB) / wTot;
+                    } else {
+                        vec3 fb = vec3(0.0);
+                        float fbCnt = 0.0;
+                        if (hasL) { fb += cL; fbCnt += 1.0; }
+                        if (hasR) { fb += cR; fbCnt += 1.0; }
+                        if (hasT) { fb += cT; fbCnt += 1.0; }
+                        if (hasB) { fb += cB; fbCnt += 1.0; }
+                        masked = (fbCnt > 0.5) ? (fb / fbCnt) : sampleTdSafe(vCodedUv);
+                    }
+                } else {
+                    // SOLID_DARK
+                    masked = vec3(0.0706, 0.0706, 0.0863);
+                }
+
+                col.rgb = mix(col.rgb, masked, alpha);
             }
             gl_FragColor = vec4(col.rgb, 1.0);
         }
@@ -341,8 +334,8 @@ object GpuVideoTranscoder {
             val encInputSurface = encoder.createInputSurface()
             encoder.start()
 
-            // 2. Initialize EGL + OpenGL ES 2.0 Surface-to-Surface Shader Pipeline (+ Silhouette Mask Atlas)
-            val atlasTracks = codedTracks.take(MAX_MASKS)
+            // 2. Initialize EGL + OpenGL ES 2.0 Surface-to-Surface Shader Pipeline
+            val activeTracks = codedTracks.take(MAX_MASKS)
             eglHelper = EglSurfacePipeline(
                 encoderSurface = encInputSurface,
                 srcW = video.width,
@@ -352,8 +345,7 @@ object GpuVideoTranscoder {
                 cropLeft = codedCrop.x.toFloat() / video.width.coerceAtLeast(1),
                 cropTop = codedCrop.y.toFloat() / video.height.coerceAtLeast(1),
                 cropW = codedCrop.width.toFloat() / video.width.coerceAtLeast(1),
-                cropH = codedCrop.height.toFloat() / video.height.coerceAtLeast(1),
-                atlasTracks = atlasTracks
+                cropH = codedCrop.height.toFloat() / video.height.coerceAtLeast(1)
             )
 
             // 3. Configure Hardware Decoder outputting directly to SurfaceTexture GPU Surface!
@@ -449,7 +441,6 @@ object GpuVideoTranscoder {
             val activeRects = FloatArray(MAX_MASKS * 4)
             val activeModes = IntArray(MAX_MASKS)
             val activeBlocks = FloatArray(MAX_MASKS * 2)
-            val activeSlots = FloatArray(MAX_MASKS)
 
             for ((segIdx, seg) in keptSegments.withIndex()) {
                 coroutineContext.ensureActive()
@@ -502,14 +493,12 @@ object GpuVideoTranscoder {
                             if (gotFrame) {
                                 val timeMs = ptsUs / 1000L
                                 var activeCnt = 0
-                                for (trackIdx in atlasTracks.indices) {
-                                    val track = atlasTracks[trackIdx]
+                                for (track in activeTracks) {
                                     if (track.positionAt(timeMs) == null) continue
-                                    val sil = if (track.useSilhouetteMask) track.silhouetteMask else null
-                                    val rx0 = sil?.normX ?: track.normX
-                                    val ry0 = sil?.normY ?: track.normY
-                                    val rw = sil?.normW ?: track.normW
-                                    val rh = sil?.normH ?: track.normH
+                                    val rx0 = track.normX
+                                    val ry0 = track.normY
+                                    val rw = track.normW
+                                    val rh = track.normH
                                     val base4 = activeCnt * 4
                                     activeRects[base4 + 0] = rx0
                                     activeRects[base4 + 1] = ry0
@@ -523,7 +512,6 @@ object GpuVideoTranscoder {
                                     }
                                     activeBlocks[activeCnt * 2 + 0] = track.mosaicBlockSize.toFloat() / video.width.coerceAtLeast(1)
                                     activeBlocks[activeCnt * 2 + 1] = track.mosaicBlockSize.toFloat() / video.height.coerceAtLeast(1)
-                                    activeSlots[activeCnt] = trackIdx.toFloat()
                                     activeCnt++
                                 }
                                 if (activeCnt > 0) maskedFramesRun++ else skippedCleanFrames++
@@ -535,7 +523,7 @@ object GpuVideoTranscoder {
                                 if (outPts <= lastOutPtsUs) outPts = lastOutPtsUs + 1000L
                                 lastOutPtsUs = outPts
 
-                                eglHelper.drawAndSwap(activeCnt, activeRects, activeModes, activeBlocks, activeSlots, outPts * 1000L)
+                                eglHelper.drawAndSwap(activeCnt, activeRects, activeModes, activeBlocks, outPts * 1000L)
                                 drainEncoder(false)
 
                                 framesProcessed++
@@ -751,15 +739,13 @@ object GpuVideoTranscoder {
         cropLeft: Float,
         cropTop: Float,
         cropW: Float,
-        cropH: Float,
-        atlasTracks: List<WatermarkTrack>
+        cropH: Float
     ) {
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
         private var programId = 0
         private var oesTexId = 0
-        private var maskAtlasTexId = 0
 
         private val stMatrix = FloatArray(16)
         private val quadBuf: FloatBuffer
@@ -773,18 +759,15 @@ object GpuVideoTranscoder {
         private val aPosLoc: Int
         private val aUvLoc: Int
         private val sTextureLoc: Int
-        private val uMaskAtlasLoc: Int
         private val uCropRectLoc: Int
         private val uTexMatrixLoc: Int
         private val uTexelSizeLoc: Int
+        private val uFrameSizeLoc: Int
         private val uSafeBoundsLoc: Int
-        private val uAtlasSlotsLoc: Int
-        private val uSlotTexelLoc: Int
         private val uMaskCountLoc: Int
         private val uMaskRectLoc: Int
         private val uMaskModeLoc: Int
         private val uMaskBlockLoc: Int
-        private val uMaskSlotLoc: Int
 
         init {
             // 1. Setup EGL14 Context + Recordable WindowSurface
@@ -836,18 +819,15 @@ object GpuVideoTranscoder {
             aPosLoc = GLES20.glGetAttribLocation(programId, "aPos")
             aUvLoc = GLES20.glGetAttribLocation(programId, "aUv")
             sTextureLoc = GLES20.glGetUniformLocation(programId, "sTexture")
-            uMaskAtlasLoc = GLES20.glGetUniformLocation(programId, "uMaskAtlas")
             uCropRectLoc = GLES20.glGetUniformLocation(programId, "uCropRect")
             uTexMatrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
             uTexelSizeLoc = GLES20.glGetUniformLocation(programId, "uTexelSize")
+            uFrameSizeLoc = GLES20.glGetUniformLocation(programId, "uFrameSize")
             uSafeBoundsLoc = GLES20.glGetUniformLocation(programId, "uSafeBounds")
-            uAtlasSlotsLoc = GLES20.glGetUniformLocation(programId, "uAtlasSlots")
-            uSlotTexelLoc = GLES20.glGetUniformLocation(programId, "uSlotTexel")
             uMaskCountLoc = GLES20.glGetUniformLocation(programId, "uMaskCount")
             uMaskRectLoc = GLES20.glGetUniformLocation(programId, "uMaskRect")
             uMaskModeLoc = GLES20.glGetUniformLocation(programId, "uMaskMode")
             uMaskBlockLoc = GLES20.glGetUniformLocation(programId, "uMaskBlock")
-            uMaskSlotLoc = GLES20.glGetUniformLocation(programId, "uMaskSlot")
 
             // Fullscreen triangle strip: (posX, posY, topDownU, topDownV)
             val quadData = floatArrayOf(
@@ -860,10 +840,9 @@ object GpuVideoTranscoder {
             quadBuf.put(quadData).position(0)
 
             // 3. Create External OES Texture + SurfaceTexture for Hardware Decoder (unit 0)
-            val texIds = IntArray(2)
-            GLES20.glGenTextures(2, texIds, 0)
+            val texIds = IntArray(1)
+            GLES20.glGenTextures(1, texIds, 0)
             oesTexId = texIds[0]
-            maskAtlasTexId = texIds[1]
 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
@@ -871,28 +850,6 @@ object GpuVideoTranscoder {
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-
-            // 4. Upload Silhouette Mask Atlas Texture (unit 1: R=featherAlpha, G=binaryMask)
-            val numSlots = atlasTracks.size.coerceAtLeast(1)
-            val atlasW = if (atlasTracks.isEmpty()) 2 else MASK_SLOT_W
-            val atlasH = if (atlasTracks.isEmpty()) 2 else (numSlots * MASK_SLOT_H)
-            val atlasBytes = buildMaskAtlasRgba(atlasTracks, atlasW, atlasH)
-            val atlasBuf = ByteBuffer.allocateDirect(atlasBytes.size).order(ByteOrder.nativeOrder())
-            atlasBuf.put(atlasBytes).position(0)
-
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskAtlasTexId)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
-                atlasW, atlasH, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, atlasBuf
-            )
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
 
             surfaceTexture = SurfaceTexture(oesTexId)
             surfaceTexture.setOnFrameAvailableListener(
@@ -907,92 +864,26 @@ object GpuVideoTranscoder {
             decoderOutputSurface = Surface(surfaceTexture)
 
             // Static shader state
-            val tx = 1f / srcW.coerceAtLeast(1)
-            val ty = 1f / srcH.coerceAtLeast(1)
-            // Keep a 2.5-texel inward margin from BOTH frame edges and crop edges so ambient fill
+            val safeSrcW = srcW.coerceAtLeast(1)
+            val safeSrcH = srcH.coerceAtLeast(1)
+            val tx = 1f / safeSrcW
+            val ty = 1f / safeSrcH
+            // Keep a generous 6-texel inward margin from BOTH frame edges and crop edges so ambient/blur
             // NEVER samples OES decoder black macroblock padding or cropped-out letterbox bars!
-            val safeMinX = (cropLeft + tx * 2.5f).coerceIn(tx * 2.5f, 0.49f)
-            val safeMinY = (cropTop + ty * 2.5f).coerceIn(ty * 2.5f, 0.49f)
-            val safeMaxX = (cropLeft + cropW - tx * 2.5f).coerceIn(safeMinX + tx, 1f - tx * 2.5f)
-            val safeMaxY = (cropTop + cropH - ty * 2.5f).coerceIn(safeMinY + ty, 1f - ty * 2.5f)
+            val marginX = maxOf(tx * 6f, 0.004f)
+            val marginY = maxOf(ty * 6f, 0.004f)
+            val safeMinX = (cropLeft + marginX).coerceIn(marginX, 0.45f)
+            val safeMinY = (cropTop + marginY).coerceIn(marginY, 0.45f)
+            val safeMaxX = (cropLeft + cropW - marginX).coerceIn(safeMinX + tx, 1f - marginX)
+            val safeMaxY = (cropTop + cropH - marginY).coerceIn(safeMinY + ty, 1f - marginY)
 
             GLES20.glViewport(0, 0, outW, outH)
             GLES20.glUseProgram(programId)
             GLES20.glUniform1i(sTextureLoc, 0)
-            GLES20.glUniform1i(uMaskAtlasLoc, 1)
             GLES20.glUniform4f(uCropRectLoc, cropLeft, cropTop, cropW, cropH)
             GLES20.glUniform2f(uTexelSizeLoc, tx, ty)
+            GLES20.glUniform2f(uFrameSizeLoc, safeSrcW.toFloat(), safeSrcH.toFloat())
             GLES20.glUniform4f(uSafeBoundsLoc, safeMinX, safeMinY, safeMaxX, safeMaxY)
-            GLES20.glUniform1f(uAtlasSlotsLoc, numSlots.toFloat())
-            GLES20.glUniform2f(uSlotTexelLoc, 1f / atlasW.toFloat(), 1f / (atlasH / numSlots).coerceAtLeast(1).toFloat())
-        }
-
-        private fun buildMaskAtlasRgba(tracks: List<WatermarkTrack>, atlasW: Int, atlasH: Int): ByteArray {
-            val data = ByteArray(atlasW * atlasH * 4)
-            if (tracks.isEmpty()) return data
-            val slotH = atlasH / tracks.size
-            for (slot in tracks.indices) {
-                val track = tracks[slot]
-                val sil = if (track.useSilhouetteMask) track.silhouetteMask else null
-                val yBase = slot * slotH
-                if (sil != null && sil.width > 0 && sil.height > 0 &&
-                    sil.binaryMask.size >= sil.width * sil.height &&
-                    sil.featherMask.size >= sil.width * sil.height
-                ) {
-                    val sw = sil.width
-                    val sh = sil.height
-                    for (y in 0 until slotH) {
-                        val fy = ((y + 0.5f) * sh / slotH.toFloat() - 0.5f).coerceIn(0f, (sh - 1).toFloat())
-                        val sy0 = fy.toInt()
-                        val sy1 = (sy0 + 1).coerceAtMost(sh - 1)
-                        val ty = fy - sy0
-                        val ny = ((y + 0.5f) * sh / slotH.toFloat()).toInt().coerceIn(0, sh - 1)
-                        val dstRow = (yBase + y) * atlasW * 4
-                        for (x in 0 until atlasW) {
-                            val fx = ((x + 0.5f) * sw / atlasW.toFloat() - 0.5f).coerceIn(0f, (sw - 1).toFloat())
-                            val sx0 = fx.toInt()
-                            val sx1 = (sx0 + 1).coerceAtMost(sw - 1)
-                            val tx = fx - sx0
-                            val nx = ((x + 0.5f) * sw / atlasW.toFloat()).toInt().coerceIn(0, sw - 1)
-
-                            val f00 = sil.featherMask[sy0 * sw + sx0].toInt() and 0xFF
-                            val f10 = sil.featherMask[sy0 * sw + sx1].toInt() and 0xFF
-                            val f01 = sil.featherMask[sy1 * sw + sx0].toInt() and 0xFF
-                            val f11 = sil.featherMask[sy1 * sw + sx1].toInt() and 0xFF
-                            val fea = ((f00 * (1f - tx) + f10 * tx) * (1f - ty) +
-                                (f01 * (1f - tx) + f11 * tx) * ty).roundToInt().coerceIn(0, 255)
-                            val bin = if ((sil.binaryMask[ny * sw + nx].toInt() and 0xFF) >= 128) 255 else 0
-
-                            val p = dstRow + x * 4
-                            data[p + 0] = fea.toByte()
-                            data[p + 1] = bin.toByte()
-                            data[p + 2] = 0
-                            data[p + 3] = 255.toByte()
-                        }
-                    }
-                } else {
-                    // Full-rectangle fallback mode: clean smooth-feathered rectangle inside this slot
-                    val featherPx = 4f
-                    for (y in 0 until slotH) {
-                        val dy = minOf(y.toFloat(), (slotH - 1 - y).toFloat())
-                        val dstRow = (yBase + y) * atlasW * 4
-                        for (x in 0 until atlasW) {
-                            val dx = minOf(x.toFloat(), (atlasW - 1 - x).toFloat())
-                            val d = minOf(dx, dy)
-                            val t = (d / featherPx).coerceIn(0f, 1f)
-                            val smooth = t * t * (3f - 2f * t)
-                            val fea = (smooth * 255f).roundToInt().coerceIn(0, 255)
-                            val bin = if (d >= 2f) 255 else 0
-                            val p = dstRow + x * 4
-                            data[p + 0] = fea.toByte()
-                            data[p + 1] = bin.toByte()
-                            data[p + 2] = 0
-                            data[p + 3] = 255.toByte()
-                        }
-                    }
-                }
-            }
-            return data
         }
 
         private fun compileShader(type: Int, src: String): Int {
@@ -1039,7 +930,6 @@ object GpuVideoTranscoder {
             maskRects: FloatArray,
             maskModes: IntArray,
             maskBlocks: FloatArray,
-            maskSlots: FloatArray,
             ptsNs: Long
         ) {
             GLES20.glViewport(0, 0, outW, outH)
@@ -1048,16 +938,12 @@ object GpuVideoTranscoder {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
 
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskAtlasTexId)
-
             GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0)
             GLES20.glUniform1i(uMaskCountLoc, maskCount)
             if (maskCount > 0) {
                 GLES20.glUniform4fv(uMaskRectLoc, maskCount, maskRects, 0)
                 GLES20.glUniform1iv(uMaskModeLoc, maskCount, maskModes, 0)
                 GLES20.glUniform2fv(uMaskBlockLoc, maskCount, maskBlocks, 0)
-                GLES20.glUniform1fv(uMaskSlotLoc, maskCount, maskSlots, 0)
             }
 
             quadBuf.position(0)
@@ -1083,7 +969,6 @@ object GpuVideoTranscoder {
                     EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     if (programId != 0) GLES20.glDeleteProgram(programId)
                     if (oesTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
-                    if (maskAtlasTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(maskAtlasTexId), 0)
                     if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                     if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
                     EGL14.eglTerminate(eglDisplay)

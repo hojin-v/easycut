@@ -1192,40 +1192,7 @@ object VideoExporter {
         val outH = codedCrop.height
         val targetBitrate = computeTargetBitrateBps(video, crop, config)
 
-        // Ensure every silhouette-enabled watermark has an extracted pixel-accurate silhouette before export!
-        val resolvedWatermarks = if (activeWatermarks.any { it.useSilhouetteMask && it.silhouetteMask == null }) {
-            onProgress(
-                ExportProgress(
-                    fraction = 0.01f,
-                    stageLabel = "고정 워터마크 형태 정밀 분석 중...",
-                    elapsedMs = System.currentTimeMillis() - startWall
-                )
-            )
-            activeWatermarks.map { track ->
-                coroutineContext.ensureActive()
-                if (track.useSilhouetteMask && track.silhouetteMask == null) {
-                    val sil = try {
-                        WatermarkSilhouetteExtractor.extract(
-                            context = context,
-                            video = video,
-                            track = track,
-                            keptSegments = keptSegments
-                        )
-                    } catch (ce: kotlinx.coroutines.CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Silhouette extraction skipped for track #${track.id}: ${e.message}")
-                        null
-                    }
-                    track.copy(silhouetteMask = sil)
-                } else {
-                    track
-                }
-            }
-        } else {
-            activeWatermarks
-        }
-        val codedTracks = resolvedWatermarks.map { mapTrackToCodedCoords(it, video.rotation) }
+        val codedTracks = activeWatermarks.map { mapTrackToCodedCoords(it, video.rotation) }
 
         Log.i(
             TAG,

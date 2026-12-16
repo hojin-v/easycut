@@ -539,9 +539,10 @@ fun TimelinePanel(
                 val sx0 = sx0Raw.coerceIn(padX, w - padX)
                 val sx1 = sx1Raw.coerceIn(padX, w - padX)
 
-                // Dark veil outside selected region (exact Galaxy Gallery look!)
-                if (sx0 > padX) drawRect(Color(0xAA000000), Offset(padX, topY), Size(sx0 - padX, barH))
-                if (sx1 < w - padX) drawRect(Color(0xAA000000), Offset(sx1, topY), Size((w - padX) - sx1, barH))
+                // Dark veil outside selected region (stronger in direct-trim mode, subtle in multi-segment mode so kept segments stay clear)
+                val veilColor = if (state.isDirectTrimMode) Color(0xAA000000) else Color(0x55000000)
+                if (sx0 > padX) drawRect(veilColor, Offset(padX, topY), Size(sx0 - padX, barH))
+                if (sx1 < w - padX) drawRect(veilColor, Offset(sx1, topY), Size((w - padX) - sx1, barH))
 
                 // Crisp Galaxy-style Yellow Trim Frame
                 val frameColor = EditorColors.TrimYellow
